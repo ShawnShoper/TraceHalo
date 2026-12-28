@@ -57,6 +57,19 @@ enum UISnapshotCapture {
         let storageReferenceSize = CGSize(width: 1_558, height: 1_010)
         let settingsReferenceSize = CGSize(width: 1_558, height: 1_010)
         let aboutReferenceSize = CGSize(width: 980, height: 624)
+        // Exercise a strip wider than the minimum configuration pane.
+        let customNetwork = AppModel()
+        customNetwork.monitorConfiguration = .standard
+        if let index = customNetwork.monitorConfiguration.statusBarComponents.firstIndex(where: { $0.network != nil }) {
+            var component = MonitorStatusBarComponent.networkRates
+            component.style = .miniChart
+            component.network?.layout = .inline
+            component.network?.unit = .megabits
+            component.network?.labels = .custom
+            component.network?.uploadLabel = "UP"
+            component.network?.downloadLabel = "DOWN"
+            customNetwork.monitorConfiguration.statusBarComponents[index] = component
+        }
         var targets = [
             rootTarget(
                 name: "00-system-map-overview",
@@ -80,6 +93,24 @@ enum UISnapshotCapture {
                 size: monitorReferenceSize,
                 workspace: .menuBarLayout,
                 locale: Locale(identifier: "en")
+            ),
+            Target(
+                name: "02-monitor-network",
+                view: wrapped(MonitorView(initialTab: .statusBar), model: model),
+                size: pageSize,
+                appearance: .darkAqua
+            ),
+            Target(
+                name: "02-monitor-network-compact-en",
+                view: AnyView(
+                    MonitorView(initialTab: .statusBar)
+                        .environment(customNetwork)
+                        .environment(AppNavigationRouter(destination: .monitor))
+                        .environment(\.locale, Locale(identifier: "en"))
+                        .environment(\.colorScheme, .light)
+                ),
+                size: CGSize(width: 1_040, height: 750),
+                appearance: .aqua
             ),
             Target(name: "03-optimizer", view: wrapped(OptimizerView(), model: model), size: pageSize),
             Target(name: "04-uninstaller", view: wrapped(UninstallerView(), model: model), size: pageSize),
@@ -160,7 +191,10 @@ enum UISnapshotCapture {
             Target(
                 name: "12-menu-bar-status-strip",
                 view: wrappedMenuBarStatusStrip(model: model),
-                size: CGSize(width: 238, height: 30)
+                size: CGSize(
+                    width: MenuBarStatusLayout.estimatedContentWidth(for: model.monitorConfiguration) + 12,
+                    height: 30
+                )
             )
         ]
 

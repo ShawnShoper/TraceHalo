@@ -23,9 +23,9 @@ final class MenuBarStatusItemController: NSObject, NSPopoverDelegate {
 
     private let model: AppModel
     private let navigationRouter: AppNavigationRouter
+    private let mainWindowActivationPolicy: NSApplication.ActivationPolicy
     private let activateMainApplication: @MainActor () -> Void
     private let popover = NSPopover()
-    private let visualState = MenuBarStatusVisualState()
     private let popoverLayoutState = MenuBarPopoverLayoutState(
         maximumColumnHeight: MenuBarPopoverSizingPolicy.maximumColumnHeight
     )
@@ -62,12 +62,14 @@ final class MenuBarStatusItemController: NSObject, NSPopoverDelegate {
         model: AppModel,
         navigationRouter: AppNavigationRouter,
         popoverAnchorOverride: NSButton? = nil,
+        mainWindowActivationPolicy: NSApplication.ActivationPolicy = .accessory,
         activateMainApplication: @escaping @MainActor () -> Void = {
             MenuBarStatusItemController.activateMainApplicationUsingWorkspace()
         }
     ) {
         self.model = model
         self.navigationRouter = navigationRouter
+        self.mainWindowActivationPolicy = mainWindowActivationPolicy
         self.activateMainApplication = activateMainApplication
         self.popoverAnchorOverride = popoverAnchorOverride
         super.init()
@@ -75,6 +77,12 @@ final class MenuBarStatusItemController: NSObject, NSPopoverDelegate {
             self,
             selector: #selector(mainWindowWillClose(_:)),
             name: NSWindow.willCloseNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(mainWindowDidBecomeKey(_:)),
+            name: NSWindow.didBecomeKeyNotification,
             object: nil
         )
     }
@@ -106,7 +114,6 @@ final class MenuBarStatusItemController: NSObject, NSPopoverDelegate {
         finishPendingPresentationMeasurement(didShow: false)
         releasePopoverContent()
         popoverPresentation = MenuBarPopoverPresentation()
-        visualState.isHighlighted = false
         statusHostingView?.removeFromSuperview()
         statusHostingView = nil
         if let statusItem {
@@ -134,14 +141,24 @@ final class MenuBarStatusItemController: NSObject, NSPopoverDelegate {
         }
     }
 
+    private func isMainWindow(_ window: NSWindow) -> Bool {
+        window === registeredMainWindow
+            || (registeredMainWindow == nil && window.identifier == TraceHaloWindowIdentity.main)
+    }
+
+    @objc
+    private func mainWindowDidBecomeKey(_ notification: Notification) {
+        // AppKit can also reopen the scene directly from the Window menu.
+        guard let window = notification.object as? NSWindow, isMainWindow(window) else { return }
+        navigationRouter.isMainWindowPresented = true
+    }
+
     @objc
     private func mainWindowWillClose(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow,
-              window === registeredMainWindow
-                || (registeredMainWindow == nil && window.identifier == TraceHaloWindowIdentity.main)
-        else { return }
+        guard let window = notification.object as? NSWindow, isMainWindow(window) else { return }
         closedMainWindow = window
         registeredMainWindow = nil
+        navigationRouter.isMainWindowPresented = false
         cancelMainWindowPresentation()
     }
 
@@ -170,7 +187,7 @@ final class MenuBarStatusItemController: NSObject, NSPopoverDelegate {
 
     private func installStatusItem() {
         let initialWidth = MenuBarStatusLayout.estimatedStatusItemWidth(
-            for: model.monitorConfiguration
+            for: model.presentableStatusConfiguration
         )
         let item = NSStatusBar.system.statusItem(withLength: initialWidth)
         guard let button = item.button else {
@@ -190,7 +207,7 @@ final class MenuBarStatusItemController: NSObject, NSPopoverDelegate {
 
         let hostedContent = MenuBarStatusHostingRoot(
             model: model,
-            visualState: visualState,
+            presentation: popoverPresentation,
             onContentSizeChange: { [weak self] size in
                 self?.applyStatusContentSize(size)
             }
@@ -325,7 +342,7 @@ final class MenuBarStatusItemController: NSObject, NSPopoverDelegate {
         }
 
         let fallbackWidth = MenuBarStatusLayout.estimatedStatusItemWidth(
-            for: model.monitorConfiguration
+            for: model.presentableStatusConfiguration
         )
         applyStatusItemWidth(fallbackWidth)
 
@@ -361,7 +378,7 @@ final class MenuBarStatusItemController: NSObject, NSPopoverDelegate {
     private func applyStatusContentSize(_ size: CGSize) {
         guard size.width.isFinite, size.width > 0 else { return }
         let estimatedContentWidth = MenuBarStatusLayout.estimatedContentWidth(
-            for: model.monitorConfiguration
+            for: model.presentableStatusConfiguration
         )
         let measuredContentWidth = max(ceil(size.width), ceil(estimatedContentWidth))
         let requiredWidth = max(
@@ -447,7 +464,6 @@ final class MenuBarStatusItemController: NSObject, NSPopoverDelegate {
         // policy here is harmless on warm opens and keeps one size authority.
         applyPopoverContentSize(layout.contentSize)
 
-        visualState.isHighlighted = true
         button.highlight(true)
         popover.show(
             relativeTo: button.bounds,
@@ -495,6 +511,7 @@ final class MenuBarStatusItemController: NSObject, NSPopoverDelegate {
         let root = MenuBarPopoverHostingRoot(
             model: model,
             navigationRouter: navigationRouter,
+            presentation: popoverPresentation,
             layoutState: popoverLayoutState,
             openMainWindowAction: { [weak self] in
                 self?.showMainWindow()
@@ -610,7 +627,9 @@ final class MenuBarStatusItemController: NSObject, NSPopoverDelegate {
         Self.windowLogger.notice("Main window requested: source=\(source.rawValue, privacy: .public)")
         closePopover()
         let application = NSApplication.shared
-        application.setActivationPolicy(.regular)
+        if application.activationPolicy() != mainWindowActivationPolicy {
+            application.setActivationPolicy(mainWindowActivationPolicy)
+        }
         application.unhide(nil)
         if let destination {
             navigationRouter.navigate(to: destination)
@@ -684,6 +703,9 @@ final class MenuBarStatusItemController: NSObject, NSPopoverDelegate {
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
         isMainWindowPresentationPending = !window.isVisible
+        if window.isVisible {
+            navigationRouter.isMainWindowPresented = true
+        }
         Self.windowLogger.notice(
             "Main window restored: visible=\(window.isVisible), minimized=\(window.isMiniaturized), key=\(window.isKeyWindow), activeSpace=\(window.isOnActiveSpace)"
         )
@@ -716,7 +738,6 @@ final class MenuBarStatusItemController: NSObject, NSPopoverDelegate {
         popoverHostingView?.deactivatePreferredContentSizeMeasurements()
         finishPendingPresentationMeasurement(didShow: false)
         popoverPresentation.dismiss()
-        visualState.isHighlighted = false
         popoverAnchorButton?.highlight(false)
     }
 
@@ -740,12 +761,12 @@ final class MenuBarStatusItemController: NSObject, NSPopoverDelegate {
     }
 
     /// Read-only diagnostics for tests and Instruments correlation. It keeps
-    /// AppKit objects private while exposing whether expensive content is
-    /// mounted and how much work the most recent opening performed.
+    /// AppKit objects private while exposing host reuse and the work performed
+    /// during the most recent opening.
     var performanceSnapshot: MenuBarPopoverPerformanceSnapshot {
         MenuBarPopoverPerformanceSnapshot(
             isPresented: popoverPresentation.isPresented,
-            isDashboardMounted: popoverHostingView != nil,
+            isHostingViewMounted: popoverHostingView != nil,
             presentationCount: completedPresentationCount,
             totalContentSizeChangeCount: totalPopoverContentSizeChangeCount,
             currentPresentationContentSizeChangeCount: popoverPresentation.isPresented
@@ -763,6 +784,7 @@ final class MenuBarStatusItemController: NSObject, NSPopoverDelegate {
     var popoverGeometrySnapshot: MenuBarPopoverGeometrySnapshot? {
         guard let popoverHostingView else { return nil }
         return MenuBarPopoverGeometrySnapshot(
+            hostingViewID: ObjectIdentifier(popoverHostingView),
             popoverContentSize: popover.contentSize,
             hostingFrame: popoverHostingView.frame,
             hostingBounds: popoverHostingView.bounds,
@@ -894,33 +916,39 @@ enum MenuBarPopoverOpacityPolicy {
     }
 }
 
-struct MenuBarPopoverPresentation: Equatable, Sendable {
+@MainActor
+@Observable
+final class MenuBarPopoverPresentation {
     private(set) var isPresented = false
     private(set) var presentationID: UInt64 = 0
-    private(set) var hasMountedDashboard = false
-
-    var shouldMountDashboard: Bool { hasMountedDashboard }
 
     @discardableResult
-    mutating func present() -> Bool {
+    func present() -> Bool {
         guard !isPresented else { return false }
         presentationID &+= 1
         isPresented = true
-        hasMountedDashboard = true
         return true
     }
 
     @discardableResult
-    mutating func dismiss() -> Bool {
+    func dismiss() -> Bool {
         guard isPresented else { return false }
         isPresented = false
         return true
+    }
+
+    func configureDashboardTransaction(_ transaction: inout Transaction) {
+        transaction.animation = nil
+        // Prevent child animations during the transition to the parked host.
+        if !isPresented {
+            transaction.disablesAnimations = true
+        }
     }
 }
 
 struct MenuBarPopoverPerformanceSnapshot: Equatable, Sendable {
     let isPresented: Bool
-    let isDashboardMounted: Bool
+    let isHostingViewMounted: Bool
     let presentationCount: Int
     let totalContentSizeChangeCount: Int
     let currentPresentationContentSizeChangeCount: Int?
@@ -930,6 +958,7 @@ struct MenuBarPopoverPerformanceSnapshot: Equatable, Sendable {
 }
 
 struct MenuBarPopoverGeometrySnapshot: Equatable, Sendable {
+    let hostingViewID: ObjectIdentifier
     let popoverContentSize: CGSize
     let hostingFrame: CGRect
     let hostingBounds: CGRect
@@ -943,12 +972,6 @@ private struct PendingPopoverPresentationMeasurement {
     let startedAt: TimeInterval
     let contentSizeChangeCountAtStart: Int
     let wasCold: Bool
-}
-
-@MainActor
-@Observable
-private final class MenuBarStatusVisualState {
-    var isHighlighted = false
 }
 
 private final class PassthroughHostingView: NSHostingView<AnyView> {
@@ -1050,14 +1073,14 @@ private struct MenuBarStatusContentSizeReader: View {
 
 private struct MenuBarStatusHostingRoot: View {
     let model: AppModel
-    let visualState: MenuBarStatusVisualState
+    let presentation: MenuBarPopoverPresentation
     let onContentSizeChange: (CGSize) -> Void
 
     var body: some View {
         MenuBarStatusStrip()
             .environment(model)
             .traceHaloLanguageEnvironment()
-            .foregroundStyle(visualState.isHighlighted ? Color.white : Color.primary)
+            .foregroundStyle(presentation.isPresented ? Color.white : Color.primary)
             .background(MenuBarStatusContentSizeReader())
             .onPreferenceChange(MenuBarStatusContentSizePreferenceKey.self) { size in
                 onContentSizeChange(size)
@@ -1065,24 +1088,49 @@ private struct MenuBarStatusHostingRoot: View {
     }
 }
 
+/// Keep AppKit's host and its collapsed geometry across presentations. Removing
+/// the live subtree also removes its SwiftUI observations and view-bound tasks.
+struct MenuBarPopoverContent<Dashboard: View>: View {
+    let presentation: MenuBarPopoverPresentation
+    let columnHeight: CGFloat
+    @ViewBuilder let dashboard: () -> Dashboard
+
+    var body: some View {
+        if presentation.isPresented {
+            dashboard()
+        } else {
+            Color.clear
+                .frame(
+                    width: MenuBarPopoverSizingPolicy.collapsedContentWidth,
+                    height: columnHeight + MenuBarPopoverSizingPolicy.contentVerticalChrome
+                )
+                .accessibilityHidden(true)
+        }
+    }
+}
+
 private struct MenuBarPopoverHostingRoot: View {
     let model: AppModel
     let navigationRouter: AppNavigationRouter
+    let presentation: MenuBarPopoverPresentation
     let layoutState: MenuBarPopoverLayoutState
     let openMainWindowAction: () -> Void
     let quitApplicationAction: () -> Void
 
     var body: some View {
-        MenuBarDashboardView(
-            maximumColumnHeightOverride: layoutState.maximumColumnHeight,
-            openMainWindowAction: openMainWindowAction,
-            quitApplicationAction: quitApplicationAction
-        )
-        .environment(model)
-        .environment(navigationRouter)
-        .traceHaloLanguageEnvironment()
+        let columnHeight = layoutState.maximumColumnHeight
+        MenuBarPopoverContent(presentation: presentation, columnHeight: columnHeight) {
+            MenuBarDashboardView(
+                maximumColumnHeightOverride: columnHeight,
+                openMainWindowAction: openMainWindowAction,
+                quitApplicationAction: quitApplicationAction
+            )
+            .environment(model)
+            .environment(navigationRouter)
+            .traceHaloLanguageEnvironment()
+        }
         .transaction { transaction in
-            transaction.animation = nil
+            presentation.configureDashboardTransaction(&transaction)
         }
         .traceHaloFocusAppearance()
     }

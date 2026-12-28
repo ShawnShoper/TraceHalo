@@ -34,6 +34,13 @@ enum ProcessOutputReader {
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
+        // Without a handler, Foundation queues a termination notification on
+        // the launching thread. A sampling worker may never run its run loop,
+        // leaving the notification holding the Process and its output pipe.
+        // This reader already checks the exit status synchronously.
+        if process.terminationHandler == nil {
+            process.terminationHandler = { _ in }
+        }
 
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(timeout))

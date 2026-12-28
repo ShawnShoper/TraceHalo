@@ -25,6 +25,7 @@ public enum RuntimeSafetyMode: String, Sendable {
 
 public enum MutationKind: String, Sendable {
     case uninstall
+    case fileTrash
     case startupItemChange
     case launchAtLogin
     case feedbackSubmission
@@ -33,6 +34,7 @@ public enum MutationKind: String, Sendable {
     func localizedTitle(locale: Locale? = nil) -> String {
         switch self {
         case .uninstall: TraceHaloLocalization.string("mutation.uninstall", defaultValue: "uninstall", locale: locale)
+        case .fileTrash: TraceHaloLocalization.string("mutation.fileTrash", defaultValue: "move files to the Trash", locale: locale)
         case .startupItemChange: TraceHaloLocalization.string("mutation.startupItem", defaultValue: "startup item change", locale: locale)
         case .launchAtLogin: TraceHaloLocalization.string("mutation.launchAtLogin", defaultValue: "launch at login", locale: locale)
         case .feedbackSubmission: TraceHaloLocalization.string("mutation.feedback", defaultValue: "feedback submission", locale: locale)

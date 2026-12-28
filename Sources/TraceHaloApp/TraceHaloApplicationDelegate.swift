@@ -75,7 +75,11 @@ final class TraceHaloApplicationDelegate: NSObject, NSApplicationDelegate {
     private let preferencesController: PreferencesPersistenceController
     private let singleInstanceGuard: TraceHaloSingleInstanceGuard
 
-    override init() {
+    override convenience init() {
+        self.init(mainWindowActivationPolicy: .regular)
+    }
+
+    init(mainWindowActivationPolicy: NSApplication.ActivationPolicy) {
         singleInstanceGuard = TraceHaloSingleInstanceGuard()
         let configuredModel = AppModel.configured()
         let router = AppNavigationRouter()
@@ -83,7 +87,8 @@ final class TraceHaloApplicationDelegate: NSObject, NSApplicationDelegate {
         navigationRouter = router
         menuBarController = MenuBarStatusItemController(
             model: configuredModel,
-            navigationRouter: router
+            navigationRouter: router,
+            mainWindowActivationPolicy: mainWindowActivationPolicy
         )
         preferencesController = PreferencesPersistenceController(model: configuredModel)
         super.init()
@@ -151,6 +156,8 @@ final class TraceHaloApplicationDelegate: NSObject, NSApplicationDelegate {
         for window in application.windows where window.isVisible && window.level == .normal {
             window.orderOut(nil)
         }
+        // orderOut does not send NSWindow.willCloseNotification.
+        navigationRouter.isMainWindowPresented = false
     }
 
     func terminateApplication() {

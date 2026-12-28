@@ -1477,8 +1477,8 @@ struct SettingsAboutBuildMetadata: Equatable {
     }
 
     static let snapshotFixture = SettingsAboutBuildMetadata(
-        version: "0.2.2",
-        build: "46",
+        version: "0.2.3",
+        build: "62",
         releaseChannel: "Beta"
     )
 

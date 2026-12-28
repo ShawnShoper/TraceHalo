@@ -6,9 +6,11 @@ import TraceHaloCore
 
 enum AppDestination: String, CaseIterable, Identifiable, Hashable {
     case dashboard
+    case networkMonitor
     case monitor
     case optimizer
     case uninstaller
+    case largeFiles
     case storage
     case graphics
     case inputDevices
@@ -26,9 +28,11 @@ enum AppDestination: String, CaseIterable, Identifiable, Hashable {
     private var rawTitle: String {
         switch self {
         case .dashboard: "实时监控"
+        case .networkMonitor: "网络监控"
         case .monitor: "菜单栏布局"
         case .optimizer: "启动优化"
         case .uninstaller: "应用管理"
+        case .largeFiles: "大文件与旧文件"
         case .storage: "存储"
         case .graphics: "图形"
         case .inputDevices: "键盘鼠标"
@@ -42,9 +46,11 @@ enum AppDestination: String, CaseIterable, Identifiable, Hashable {
     var symbol: String {
         switch self {
         case .dashboard: "waveform.path.ecg"
+        case .networkMonitor: "network"
         case .monitor: "menubar.rectangle"
         case .optimizer: "power"
         case .uninstaller: "app.badge.checkmark"
+        case .largeFiles: "folder"
         case .storage: "internaldrive"
         case .graphics: "display"
         case .inputDevices: "keyboard"
@@ -131,10 +137,14 @@ struct DashboardNetworkReading {
     let receivedBytesPerSecond: Double?
     let sentBytesPerSecond: Double?
 
-    init(interfaces: [NetworkInterfaceState]) {
+    init(interfaces: [NetworkInterfaceState], interfaceName: String? = nil) {
         // Traffic can cross both a virtual interface and its underlying link.
-        // Count only active hardware links to avoid counting those bytes twice.
-        activeInterfaces = interfaces.filter { $0.isActive && $0.name.hasPrefix("en") }
+        // A pinned interface is never substituted by another link when it disconnects.
+        activeInterfaces = interfaces.filter { link in
+            guard link.isActive else { return false }
+            if let interfaceName { return link.name == interfaceName }
+            return link.name.hasPrefix("en")
+        }
         receivedBytesPerSecond = Self.aggregate(activeInterfaces.compactMap(\.receivedBytesPerSecond))
         sentBytesPerSecond = Self.aggregate(activeInterfaces.compactMap(\.sentBytesPerSecond))
     }
@@ -511,6 +521,7 @@ final class AppModel {
     private struct TelemetryFrame {
         var snapshot: SystemSnapshot
         var history: [MonitorMetric: [Double]]
+        var interfaceHistory: [String: [MonitorMetric: [Double]]] = [:]
     }
 
     private struct DashboardObservation: Equatable {
@@ -525,6 +536,7 @@ final class AppModel {
         let editableIDs: Set<String>
     }
 
+    let networkTraffic = NetworkTrafficMonitor()
     private var telemetry: TelemetryFrame
     private(set) var dashboardHistory: [DashboardTelemetrySample]
     private(set) var dashboardEvents: [DashboardEventRecord]
@@ -533,6 +545,7 @@ final class AppModel {
     var monitorConfiguration: MonitorConfiguration
     var startupItems: [StartupItem] = []
     var applications: [ApplicationCandidate] = []
+    let largeFiles: LargeFilesViewModel
     var storageHealth: [String: StorageHealth] = [:]
     var selectedApplicationID: String?
     var isRefreshing = false
@@ -614,7 +627,8 @@ final class AppModel {
         dashboardHistoryNow: @escaping () -> Date = Date.init,
         startupPreloadSchedule: StartupPreloadSchedule = .standard,
         storageHealthStaleInterval: TimeInterval = StorageHealthRefreshPolicy.defaultStaleInterval,
-        storageHealthNow: @escaping () -> Date = Date.init
+        storageHealthNow: @escaping () -> Date = Date.init,
+        largeFilesViewModel: LargeFilesViewModel? = nil
     ) {
         self.metricsProvider = metricsProvider
         self.startupProvider = startupProvider
@@ -628,6 +642,7 @@ final class AppModel {
         self.startupPreloadSchedule = startupPreloadSchedule
         self.storageHealthStaleInterval = storageHealthStaleInterval
         self.storageHealthNow = storageHealthNow
+        self.largeFiles = largeFilesViewModel ?? LargeFilesViewModel()
         editableLaunchAgentsDirectory = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
             .standardizedFileURL.path
@@ -713,6 +728,9 @@ final class AppModel {
     /// Closing the main window must not freeze the menu-bar monitor.
     func startMonitoring() {
         guard refreshLoopTask == nil else { return }
+        if dataSource == .live, RuntimeSafetyMode.current == .live {
+            networkTraffic.start()
+        }
         startupPreloadStatus.beginIfNeeded()
         refreshLoopTask = Task { [weak self] in
             await self?.runRefreshLoop()
@@ -720,6 +738,7 @@ final class AppModel {
     }
 
     func stopMonitoring() {
+        networkTraffic.stop()
         refreshLoopTask?.cancel()
         refreshLoopTask = nil
         storageHealthSyncTask?.cancel()
@@ -1119,13 +1138,16 @@ final class AppModel {
         if let value = newSnapshot.cooling.fans.first?.currentRPM {
             Self.appendHistory(.fanSpeed, Double(value), to: &nextHistory)
         }
-        let receivedRates = newSnapshot.networkInterfaces.compactMap(\.receivedBytesPerSecond)
-        if !receivedRates.isEmpty {
-            Self.appendHistory(.networkReceived, receivedRates.reduce(0, +), to: &nextHistory)
-        }
-        let sentRates = newSnapshot.networkInterfaces.compactMap(\.sentBytesPerSecond)
-        if !sentRates.isEmpty {
-            Self.appendHistory(.networkSent, sentRates.reduce(0, +), to: &nextHistory)
+        let interfaces = newSnapshot.networkInterfaces
+        Self.updateNetworkHistory(DashboardNetworkReading(interfaces: interfaces), in: &nextHistory)
+        // Retain only the short, in-memory series for explicitly selected interfaces.
+        var interfaceHistory: [String: [MonitorMetric: [Double]]] = [:]
+        for component in monitorConfiguration.statusBarComponents {
+            guard let name = component.network?.interfaceName else { continue }
+            var history = telemetry.interfaceHistory[name] ?? [:]
+            let reading = DashboardNetworkReading(interfaces: interfaces, interfaceName: name)
+            Self.updateNetworkHistory(reading, in: &history)
+            interfaceHistory[name] = history
         }
         if let value = newSnapshot.battery.chargePercent {
             Self.appendHistory(.batteryCharge, value, to: &nextHistory)
@@ -1133,7 +1155,7 @@ final class AppModel {
         Self.appendHistory(.uptime, newSnapshot.identity.uptime, to: &nextHistory)
 
         guard !Task.isCancelled else { return }
-        telemetry = TelemetryFrame(snapshot: newSnapshot, history: nextHistory)
+        telemetry = TelemetryFrame(snapshot: newSnapshot, history: nextHistory, interfaceHistory: interfaceHistory)
         appendStorageIOHistory(from: newSnapshot)
         appendDashboardHistory(from: newSnapshot)
         recordDashboardEvents(from: newSnapshot)
@@ -1543,6 +1565,7 @@ final class AppModel {
     }
 
     private func removeApplicationFromInventory(_ applicationID: String) {
+        largeFiles.applicationWasRemoved(at: URL(fileURLWithPath: applicationID))
         applications.removeAll { $0.id == applicationID }
         unavailableApplicationSizeIDs.remove(applicationID)
         enrichedApplicationIDs.remove(applicationID)
@@ -1552,8 +1575,16 @@ final class AppModel {
         }
     }
 
-    func history(for metric: MonitorMetric) -> [Double] {
-        telemetry.history[metric] ?? []
+    func history(for metric: MonitorMetric, interfaceName: String? = nil) -> [Double] {
+        if let interfaceName { return telemetry.interfaceHistory[interfaceName]?[metric] ?? [] }
+        return telemetry.history[metric] ?? []
+    }
+
+    func networkReading(interfaceName: String? = nil) -> DashboardNetworkReading {
+        DashboardNetworkReading(
+            interfaces: hasLoadedSnapshot ? snapshot.networkInterfaces : [],
+            interfaceName: interfaceName
+        )
     }
 
     func formattedValue(for metric: MonitorMetric) -> String {
@@ -1568,9 +1599,9 @@ final class AppModel {
         case .temperature: snapshot.cpu.temperatureCelsius.map { temperatureUnit.formatted(celsius: $0) } ?? "—"
         case .fanSpeed: snapshot.cooling.fans.first.map { "\($0.currentRPM) RPM" } ?? "—"
         case .networkReceived:
-            aggregateRate(snapshot.networkInterfaces.compactMap(\.receivedBytesPerSecond))
+            networkReading().receivedBytesPerSecond.map { MetricFormatter.rate(bytesPerSecond: $0) } ?? "—"
         case .networkSent:
-            aggregateRate(snapshot.networkInterfaces.compactMap(\.sentBytesPerSecond))
+            networkReading().sentBytesPerSecond.map { MetricFormatter.rate(bytesPerSecond: $0) } ?? "—"
         case .batteryCharge: snapshot.battery.chargePercent.map { MetricFormatter.percent($0) } ?? "—"
         case .batteryHealth: batteryHealthTitle(snapshot.battery.health)
         case .uptime: MetricFormatter.duration(snapshot.identity.uptime)
@@ -1631,9 +1662,22 @@ final class AppModel {
         self.lastError = remaining.isEmpty ? nil : remaining.joined(separator: "\n")
     }
 
-    private func aggregateRate(_ values: [Double]) -> String {
-        guard !values.isEmpty else { return "—" }
-        return MetricFormatter.rate(bytesPerSecond: values.reduce(0, +))
+    private static func updateNetworkHistory(
+        _ reading: DashboardNetworkReading,
+        in history: inout [MonitorMetric: [Double]]
+    ) {
+        // A disconnected interface has no measurement. Do not leave a stale chart
+        // on screen or join the old and new connections with a fictitious zero.
+        if let received = reading.receivedBytesPerSecond {
+            appendHistory(.networkReceived, received, to: &history)
+        } else {
+            history.removeValue(forKey: .networkReceived)
+        }
+        if let sent = reading.sentBytesPerSecond {
+            appendHistory(.networkSent, sent, to: &history)
+        } else {
+            history.removeValue(forKey: .networkSent)
+        }
     }
 
     private static func dashboardSample(from snapshot: SystemSnapshot) -> DashboardTelemetrySample {

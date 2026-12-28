@@ -146,7 +146,10 @@ public actor LiveSystemService: SystemMetricsProviding {
         let capturedAt = Date()
         async let smcSampleTask = smcSensorReader.snapshot()
 
-        let currentTicks = Self.readCPUTicks()
+        // mach_host_self() returns a send right, separate from the CPU info buffer.
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
+        let currentTicks = Self.readCPUTicks(host: host)
         let cpuPercentages = Self.cpuPercentages(current: currentTicks, previous: previousCPUTicks)
         previousCPUTicks = currentTicks
 
@@ -185,7 +188,7 @@ public actor LiveSystemService: SystemMetricsProviding {
         previousNetworkCounters = networkResult.counters
         previousNetworkDate = capturedAt
 
-        let memory = Self.readMemory(topProcesses: cachedMemoryProcesses)
+        let memory = Self.readMemory(host: host, topProcesses: cachedMemoryProcesses)
         var identity = cachedIdentity ?? Self.readHardwareIdentity(totalMemory: memory.totalBytes)
         identity.physicalMemoryBytes = memory.totalBytes > 0
             ? memory.totalBytes
@@ -300,13 +303,13 @@ public actor LiveSystemService: SystemMetricsProviding {
         )
     }
 
-    private static func readCPUTicks() -> [CPUTicks] {
+    private static func readCPUTicks(host: host_t) -> [CPUTicks] {
         var processorCount: natural_t = 0
         var processorInfo: processor_info_array_t?
         var processorInfoCount: mach_msg_type_number_t = 0
 
         let result = host_processor_info(
-            mach_host_self(),
+            host,
             PROCESSOR_CPU_LOAD_INFO,
             &processorCount,
             &processorInfo,
@@ -442,7 +445,7 @@ public actor LiveSystemService: SystemMetricsProviding {
         return (usages, counters, names)
     }
 
-    private static func readMemory(topProcesses: [ProcessUsage]) -> MemoryState {
+    private static func readMemory(host: host_t, topProcesses: [ProcessUsage]) -> MemoryState {
         let total = ProcessInfo.processInfo.physicalMemory
         var statistics = vm_statistics64()
         var count = mach_msg_type_number_t(
@@ -450,7 +453,7 @@ public actor LiveSystemService: SystemMetricsProviding {
         )
         let result = withUnsafeMutablePointer(to: &statistics) { pointer in
             pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, rebound, &count)
+                host_statistics64(host, HOST_VM_INFO64, rebound, &count)
             }
         }
 
@@ -471,7 +474,7 @@ public actor LiveSystemService: SystemMetricsProviding {
         }
 
         var kernelPageSize: vm_size_t = 0
-        let pageSizeResult = host_page_size(mach_host_self(), &kernelPageSize)
+        let pageSizeResult = host_page_size(host, &kernelPageSize)
         let pageSize = pageSizeResult == KERN_SUCCESS ? UInt64(kernelPageSize) : UInt64(getpagesize())
         let active = UInt64(statistics.active_count) * pageSize
         let wired = UInt64(statistics.wire_count) * pageSize

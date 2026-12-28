@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import TraceHaloCore
 import XCTest
 @testable import TraceHaloApp
 
@@ -65,6 +66,42 @@ final class MonitorWorkspaceRenderingTests: XCTestCase {
                 XCTAssertFalse(image.bitmap.isEmpty, "\(Int(size.width))×\(Int(size.height)) 未生成内存位图")
             }
         }
+    }
+
+    @MainActor
+    func testNetworkEditorFollowsAdditionReorderingAndRemovalInNarrowPane() async throws {
+        let model = AppModel()
+        model.monitorConfiguration = .standard
+        model.monitorConfiguration.statusBarComponents.removeAll { $0.network != nil }
+        let host = NSHostingView(
+            rootView: NetworkStatusSettings()
+                .environment(model)
+                .environment(\.locale, Locale(identifier: "en"))
+                .frame(width: 368, height: 328, alignment: .top)
+        )
+        let frame = NSRect(x: 0, y: 0, width: 368, height: 328)
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+        await InMemoryHostingRenderer.settleUI(host)
+        let initial = try InMemoryHostingRenderer.bitmapData(for: host)
+        model.monitorConfiguration.addNetworkStatus()
+        await InMemoryHostingRenderer.settleUI(host)
+        let added = try InMemoryHostingRenderer.bitmapData(for: host)
+        XCTAssertNotEqual(added, initial)
+        let last = model.monitorConfiguration.statusBarComponents.count - 1
+        model.monitorConfiguration.statusBarComponents.swapAt(0, last)
+        model.monitorConfiguration.statusBarComponents[0].network?.labels = .custom
+        model.monitorConfiguration.statusBarComponents[0].network?.interfaceName = "en99"
+        await InMemoryHostingRenderer.settleUI(host)
+        XCTAssertNotEqual(try InMemoryHostingRenderer.bitmapData(for: host), added)
+        model.monitorConfiguration.statusBarComponents.removeFirst()
+        await InMemoryHostingRenderer.settleUI(host)
+        XCTAssertEqual(try InMemoryHostingRenderer.bitmapData(for: host), initial)
     }
 
     @MainActor

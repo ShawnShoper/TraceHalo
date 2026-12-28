@@ -6,10 +6,10 @@ import TraceHaloCore
 
 final class MenuBarStatusLayoutTests: XCTestCase {
     func testSenseiDefaultLayoutUsesFullVariableWidth() {
-        XCTAssertEqual(
-            MenuBarStatusLayout.estimatedStatusItemWidth(for: .standard),
-            226
-        )
+        var configuration = MonitorConfiguration.standard
+        XCTAssertEqual(MenuBarStatusLayout.estimatedStatusItemWidth(for: configuration), 280)
+        configuration.statusBarComponents.removeAll { $0.network != nil }
+        XCTAssertEqual(MenuBarStatusLayout.estimatedStatusItemWidth(for: configuration), 226)
     }
 
     func testCompactAndIconOnlyModesUseExpectedWidths() {
@@ -25,6 +25,147 @@ final class MenuBarStatusLayoutTests: XCTestCase {
             MenuBarStatusLayout.estimatedStatusItemWidth(for: configuration),
             24
         )
+    }
+
+    func testNetworkRateUnitsAndMissingReadings() {
+        let locale = Locale(identifier: "en")
+        let automatic = NetworkStatusOptions.Unit.automatic
+        for value: Double? in [nil, -.infinity, .nan, -1] {
+            XCTAssertEqual(automatic.formatted(value, locale: locale), "—")
+        }
+        XCTAssertEqual(automatic.formatted(0, locale: locale), "0 B/s")
+        XCTAssertEqual(automatic.formatted(1023, locale: locale), "1023 B/s")
+        XCTAssertEqual(automatic.formatted(1024, locale: locale), "1 KB/s")
+        XCTAssertEqual(automatic.formatted(1_310_720, locale: locale), "1.25 MB/s")
+        XCTAssertEqual(automatic.formatted(1_073_741_824, locale: locale), "1 GB/s")
+        XCTAssertEqual(NetworkStatusOptions.Unit.kilobytes.formatted(1_048_576, locale: locale), "1024 KB/s")
+        XCTAssertEqual(NetworkStatusOptions.Unit.megabytes.formatted(1, locale: locale), "<0.01 MB/s")
+        XCTAssertEqual(NetworkStatusOptions.Unit.megabits.formatted(1_000_000, locale: locale), "8 Mbps")
+    }
+
+    func testNetworkDirectionLabelsAndValuesStayPaired() {
+        let reading = DashboardNetworkReading(interfaces: [
+            .init(name: "en0", displayName: "Wi-Fi", localAddress: nil, isActive: true,
+                  receivedBytesPerSecond: 2048, sentBytesPerSecond: 0)
+        ])
+        var options = NetworkStatusOptions()
+        let locale = Locale(identifier: "zh-Hans")
+        let rows = options.rows(for: reading, locale: locale)
+        XCTAssertEqual(rows.map(\.metric), [.networkSent, .networkReceived])
+        XCTAssertEqual(rows.map(\.value), ["0 B/s", "2 KB/s"])
+        XCTAssertEqual(rows.map(\.label), ["↑", "↓"])
+        options.labels = .abbreviations
+        XCTAssertEqual(options.rows(for: reading, locale: locale).map(\.label), ["UP", "DN"])
+        options.labels = .custom
+        options.uploadLabel = " 出 "
+        options.downloadLabel = "  "
+        options.direction = .download
+        XCTAssertEqual(options.rows(for: reading, locale: locale).map(\.label), ["↓"])
+        options.direction = .upload
+        XCTAssertEqual(options.rows(for: reading, locale: locale).map(\.label), ["出"])
+        XCTAssertEqual(options.rows(for: reading, locale: locale).map(\.value), ["0 B/s"])
+    }
+
+    @MainActor
+    func testNetworkChartAndRatesUseOnlyTheSelectedLinkAndClearOnDisconnect() async {
+        var active = SystemSnapshot.fixture
+        active.networkInterfaces = [
+            .init(name: "en0", displayName: "Wi-Fi", localAddress: nil, isActive: true,
+                  receivedBytesPerSecond: 1024, sentBytesPerSecond: 128),
+            .init(name: "en7", displayName: "Ethernet", localAddress: nil, isActive: true,
+                  receivedBytesPerSecond: 512, sentBytesPerSecond: 256),
+            .init(name: "utun1", displayName: "VPN", localAddress: nil, isActive: true,
+                  receivedBytesPerSecond: 1024, sentBytesPerSecond: 128)
+        ]
+        var offline = active
+        offline.networkInterfaces[0].isActive = false
+        var unplugged = offline
+        unplugged.networkInterfaces.removeFirst()
+        let model = AppModel(metricsProvider: SequencedMetricsProvider(snapshots: [active, offline, unplugged, active]))
+        model.monitorConfiguration.statusBarComponents = [.networkRates]
+        model.monitorConfiguration.statusBarComponents[0].network?.interfaceName = "en0"
+        await model.refreshAll()
+        XCTAssertEqual(model.history(for: .networkReceived).last, 1536)
+        XCTAssertEqual(model.history(for: .networkSent).last, 384)
+        XCTAssertEqual(model.formattedValue(for: .networkReceived), MetricFormatter.rate(bytesPerSecond: 1536))
+        XCTAssertEqual(model.history(for: .networkReceived, interfaceName: "en0"), [1024])
+        XCTAssertEqual(model.history(for: .networkSent, interfaceName: "en0"), [128])
+        XCTAssertEqual(model.networkReading(interfaceName: "en0").sentBytesPerSecond, 128)
+        for _ in 0..<2 {
+            await model.refreshAll()
+            XCTAssertNil(model.networkReading(interfaceName: "en0").receivedBytesPerSecond)
+            XCTAssertTrue(model.history(for: .networkReceived, interfaceName: "en0").isEmpty)
+            XCTAssertEqual(model.networkReading().receivedBytesPerSecond, 512)
+            XCTAssertEqual(model.history(for: .networkSent).last, 256)
+        }
+        model.monitorConfiguration.statusBarComponents[0].network?.interfaceName = "en7"
+        await model.refreshAll()
+        XCTAssertEqual(model.history(for: .networkSent, interfaceName: "en7"), [256])
+        XCTAssertTrue(model.history(for: .networkSent, interfaceName: "en0").isEmpty)
+    }
+
+    @MainActor
+    func testUnavailableBatteryDoesNotDisplaceNetworkInCompactMode() {
+        let model = AppModel()
+        model.monitorConfiguration = MonitorConfiguration(
+            panels: [],
+            statusBarLayoutMode: .compact,
+            statusBarComponents: [
+                .init(style: .value, metric: .batteryCharge, title: "BAT"),
+                .networkRates
+            ]
+        )
+        let configuration = model.presentableStatusConfiguration
+        XCTAssertNotNil(MenuBarStatusLayout.displayedComponents(in: configuration).first?.network)
+        XCTAssertEqual(model.monitorConfiguration.statusBarComponents.count, 2)
+    }
+
+    @MainActor
+    func testNetworkInCompactModeIsOneItemWithStableMeasuredWidth() async throws {
+        var idle = SystemSnapshot.fixture
+        idle.networkInterfaces[0].sentBytesPerSecond = 0
+        idle.networkInterfaces[0].receivedBytesPerSecond = 0
+        let model = AppModel(metricsProvider: SequencedMetricsProvider(snapshots: [idle, .fixture]))
+        model.monitorConfiguration = .standard
+        let last = model.monitorConfiguration.statusBarComponents.count - 1
+        model.monitorConfiguration.statusBarComponents.swapAt(0, last)
+        model.monitorConfiguration.statusBarLayoutMode = .compact
+        let host = NSHostingView(rootView: MenuBarStatusStrip().environment(model))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 22),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+
+        func render() async throws -> Data {
+            let width = MenuBarStatusLayout.estimatedContentWidth(for: model.monitorConfiguration)
+            window.setContentSize(NSSize(width: width, height: 22))
+            await InMemoryHostingRenderer.settleUI(host)
+            XCTAssertEqual(host.fittingSize.width, width, accuracy: 0.5)
+            XCTAssertEqual(host.fittingSize.height, 22, accuracy: 0.5)
+            return try InMemoryHostingRenderer.bitmapData(for: host)
+        }
+
+        await model.refreshAll()
+        let first = try await render()
+        let stackedWidth = host.fittingSize.width
+        await model.refreshAll()
+        let second = try await render()
+        XCTAssertNotEqual(first, second)
+        XCTAssertEqual(host.fittingSize.width, stackedWidth)
+        model.monitorConfiguration.statusBarComponents[0].style = .miniChart
+        model.monitorConfiguration.statusBarComponents[0].network?.layout = .inline
+        model.monitorConfiguration.statusBarComponents[0].network?.labels = .custom
+        model.monitorConfiguration.statusBarComponents[0].network?.unit = .megabits
+        _ = try await render()
+        XCTAssertGreaterThan(host.fittingSize.width, stackedWidth)
+        model.monitorConfiguration.statusBarComponents[0].network?.direction = .download
+        _ = try await render()
+        model.monitorConfiguration.statusBarComponents[0].isVisible = false
+        XCTAssertEqual(MenuBarStatusLayout.displayedComponents(in: model.monitorConfiguration).first?.metric, .memoryPressure)
     }
 
     func testAllHiddenComponentsFallBackToClickableIconWidth() {
@@ -126,6 +267,114 @@ final class MenuBarStatusLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testPopoverMetricTransitionsStayStaticWithoutChangingPreviewOrInlineDetails() {
+        let popover = MenuBarDashboardPresentationMode.popover
+        XCTAssertEqual(popover.metricTransition(reduceMotion: false), .identity)
+        XCTAssertEqual(popover.metricTransition(reduceMotion: true), .identity)
+        for mode in [MenuBarDashboardPresentationMode.embeddedPreview, .inlineDetails(.cpu)] {
+            XCTAssertEqual(mode.metricTransition(reduceMotion: false), .numericText())
+            XCTAssertEqual(mode.metricTransition(reduceMotion: true), .identity)
+        }
+    }
+
+    @MainActor
+    func testPopoverCPUValueStillRedrawsWithStableGeometry() async throws {
+        let samples = [12.0, 81.0].map { percent in
+            var snapshot = SystemSnapshot.fixture
+            snapshot.cpu.totalPercent = percent
+            return snapshot
+        }
+        let model = AppModel(metricsProvider: SequencedMetricsProvider(snapshots: samples))
+        let host = NSHostingView(
+            rootView: MenuBarDashboardView(maximumColumnHeightOverride: 640)
+                .environment(model)
+                .environment(AppNavigationRouter(destination: .dashboard))
+        )
+        let size = host.fittingSize
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+
+        func cpuTile() async throws -> Data {
+            await model.refreshAll()
+            await InMemoryHostingRenderer.settleUI(host)
+            XCTAssertEqual(host.fittingSize, size)
+            let height = MenuBarDashboardLayout.headerHeight
+            let rect = NSRect(
+                x: MenuBarDashboardLayout.horizontalChrome,
+                y: host.isFlipped ? MenuBarDashboardLayout.verticalChrome
+                    : size.height - MenuBarDashboardLayout.verticalChrome - height,
+                width: MenuBarDashboardLayout.primaryColumnWidth / 3,
+                height: height
+            )
+            return try InMemoryHostingRenderer.bitmapData(for: host, in: rect)
+        }
+
+        let low = try await cpuTile()
+        let high = try await cpuTile()
+        XCTAssertNotEqual(low, high, "关闭数字滚动过渡后，CPU 读数仍需随新样本更新")
+    }
+
+    @MainActor
+    func testClosedPopoverStopsReadingTelemetryWhileStatusStripKeepsUpdating() async throws {
+        let samples = [12.0, 81, 37, 63].map { percent in
+            var snapshot = SystemSnapshot.fixture
+            snapshot.cpu.totalPercent = percent
+            return snapshot
+        }
+        let model = AppModel(metricsProvider: SequencedMetricsProvider(snapshots: samples))
+        model.monitorConfiguration = .standard
+        let presentation = MenuBarPopoverPresentation()
+        var panelReads: [Double] = []
+        let host = NSHostingView(rootView: VStack(spacing: 0) {
+            MenuBarStatusStrip()
+            MenuBarPopoverContent(presentation: presentation, columnHeight: 430) {
+                PopoverSampleProbe(model: model) { panelReads.append($0) }
+            }
+        }.environment(model))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 500, height: 472),
+            styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer {
+            window.contentView = nil
+            window.close()
+        }
+
+        await model.refreshAll()
+        presentation.present()
+        await InMemoryHostingRenderer.settleUI(host)
+        XCTAssertEqual(panelReads.last, 12)
+
+        presentation.dismiss()
+        await InMemoryHostingRenderer.settleUI(host)
+        let first = try InMemoryHostingRenderer.bitmapData(for: host)
+        panelReads.removeAll()
+        await model.refreshAll()
+        await InMemoryHostingRenderer.settleUI(host)
+        XCTAssertNotEqual(try InMemoryHostingRenderer.bitmapData(for: host), first)
+        await model.refreshAll()
+        await InMemoryHostingRenderer.settleUI(host)
+        XCTAssertTrue(panelReads.isEmpty, "关闭后面板不应继续读取遥测数据")
+
+        presentation.present()
+        await InMemoryHostingRenderer.settleUI(host)
+        XCTAssertEqual(panelReads.first, 37, "重开时必须直接读取最新样本")
+        await model.refreshAll()
+        await InMemoryHostingRenderer.settleUI(host)
+        XCTAssertEqual(panelReads.last, 63)
+    }
+
+    @MainActor
     func testCPUChartHeightRepresentsAbsoluteUsagePercent() async throws {
         for percentage in [0.0, 11.0, 81.0] {
             let fraction = try await renderedCPUChartFraction(history: [percentage])
@@ -223,6 +472,17 @@ final class MenuBarStatusLayoutTests: XCTestCase {
             return 0
         }
         return (18.5 - weightedY / max(weight, 1) / pixelsPerPoint) / 15
+    }
+}
+
+private struct PopoverSampleProbe: View {
+    let model: AppModel
+    let record: (Double) -> Void
+
+    var body: some View {
+        let value = model.snapshot.cpu.totalPercent
+        let _ = record(value)
+        Text("\(value)")
     }
 }
 

@@ -82,7 +82,11 @@ actor DashboardHistoryStore: DashboardHistoryPersisting {
     private let fileManager: FileManager
     private let maximumSampleCount: Int
     private let hardByteLimit: Int
-    private var cachedSamples: [DashboardTelemetrySample] = []
+    // Use the same day boundaries as the on-disk segments. Unchanged days
+    // share their buffers across writes and need no new plist encoding.
+    private typealias Segments = [Int64: [DashboardTelemetrySample]]
+    private var cachedDays: Segments = [:]
+    private var encodedDaySizes: [Int64: Int] = [:]
     private var hasLoaded = false
 
     init(
@@ -113,7 +117,8 @@ actor DashboardHistoryStore: DashboardHistoryPersisting {
         now: Date
     ) async -> DashboardHistoryLoadResult {
         guard ensureDirectoryExists() else {
-            cachedSamples = []
+            cachedDays = [:]
+            encodedDaySizes = [:]
             hasLoaded = true
             return DashboardHistoryLoadResult(samples: [])
         }
@@ -143,14 +148,17 @@ actor DashboardHistoryStore: DashboardHistoryPersisting {
         }
 
         invalidURLs.forEach(removeItemIfPresent)
-        cachedSamples = constrainedSamples(
-            loadedSamples,
-            retention: retention,
-            now: now
-        )
-        synchronizeAllSegments(with: cachedSamples)
+        let cutoff = now.addingTimeInterval(-retention.duration)
+        var byMinute: [Int64: DashboardTelemetrySample] = [:]
+        for sample in loadedSamples where sample.date >= cutoff && sample.date <= now && Self.isValid(sample) {
+            let minute = Self.minuteBucket(for: sample.date)
+            if let existing = byMinute[minute], existing.date > sample.date { continue }
+            byMinute[minute] = sample
+        }
+        let sorted = byMinute.values.sorted { $0.date < $1.date }
+        apply(Dictionary(grouping: sorted) { Self.dayIndex(for: $0.date) }, rewriteAll: true)
         hasLoaded = true
-        return DashboardHistoryLoadResult(samples: cachedSamples)
+        return history()
     }
 
     func record(
@@ -162,21 +170,26 @@ actor DashboardHistoryStore: DashboardHistoryPersisting {
             _ = await load(retention: retention, now: now)
         }
 
-        var next = cachedSamples
         let cutoff = now.addingTimeInterval(-retention.duration)
-        if sample.date >= cutoff,
-           sample.date <= now,
-           Self.isValid(sample) {
-            let bucket = Self.minuteBucket(for: sample.date)
-            next.removeAll { Self.minuteBucket(for: $0.date) == bucket }
-            next.append(sample)
+        var next = retainedDays(from: cutoff, through: now)
+        if sample.date >= cutoff, sample.date <= now, Self.isValid(sample) {
+            let day = Self.dayIndex(for: sample.date)
+            let minute = Self.minuteBucket(for: sample.date)
+            if var rows = next[day], let last = rows.last,
+               Self.minuteBucket(for: last.date) >= minute,
+               let index = rows.firstIndex(where: { Self.minuteBucket(for: $0.date) >= minute }) {
+                // An out-of-order sample still replaces its own minute.
+                if Self.minuteBucket(for: rows[index].date) == minute {
+                    rows[index] = sample
+                } else {
+                    rows.insert(sample, at: index)
+                }
+                next[day] = rows
+            } else {
+                next[day, default: []].append(sample)
+            }
         }
-        let constrained = constrainedSamples(next, retention: retention, now: now)
-        guard constrained != cachedSamples else { return }
-
-        let previous = cachedSamples
-        cachedSamples = constrained
-        synchronizeChangedSegments(from: previous, to: cachedSamples)
+        apply(next)
     }
 
     func updateRetention(
@@ -187,77 +200,84 @@ actor DashboardHistoryStore: DashboardHistoryPersisting {
             return await load(retention: retention, now: now)
         }
 
-        let previous = cachedSamples
-        cachedSamples = constrainedSamples(
-            cachedSamples,
-            retention: retention,
-            now: now
-        )
-        synchronizeChangedSegments(from: previous, to: cachedSamples)
-        return DashboardHistoryLoadResult(samples: cachedSamples)
+        apply(retainedDays(from: now.addingTimeInterval(-retention.duration), through: now))
+        return history()
     }
 
-    private func constrainedSamples(
-        _ samples: [DashboardTelemetrySample],
-        retention: DashboardHistoryRetention,
-        now: Date
-    ) -> [DashboardTelemetrySample] {
-        let cutoff = now.addingTimeInterval(-retention.duration)
-        let sorted = samples
-            .enumerated()
-            .filter { _, sample in
-                sample.date >= cutoff
-                    && sample.date <= now
-                    && Self.isValid(sample)
+    private func history() -> DashboardHistoryLoadResult {
+        DashboardHistoryLoadResult(samples: cachedDays.keys.sorted().flatMap { cachedDays[$0] ?? [] })
+    }
+
+    private func retainedDays(from cutoff: Date, through now: Date) -> Segments {
+        var days: Segments = [:]
+        for (day, rows) in cachedDays {
+            guard let first = rows.first, let last = rows.last,
+                  first.date <= now, last.date >= cutoff else { continue }
+            if first.date >= cutoff && last.date <= now {
+                days[day] = rows
+            } else {
+                let kept = rows.filter { $0.date >= cutoff && $0.date <= now }
+                if !kept.isEmpty { days[day] = kept }
             }
-            .sorted { lhs, rhs in
-                if lhs.element.date == rhs.element.date {
-                    return lhs.offset < rhs.offset
+        }
+        return days
+    }
+
+    /// Apply the count cap before the byte cap, newest first. Only the
+    /// newest day can be partially retained to fit the byte budget.
+    private func apply(_ days: Segments, rewriteAll: Bool = false) {
+        var next: Segments = [:]
+        var sizes: [Int64: Int] = [:]
+        var writes: [Int64: Data] = [:]
+        var remainingCount = maximumSampleCount
+        var remainingBytes = hardByteLimit
+        for day in days.keys.sorted(by: >) {
+            guard remainingCount > 0, remainingBytes > 0, var rows = days[day] else { break }
+            if rows.count > remainingCount {
+                rows = Array(rows.suffix(remainingCount))
+            }
+            let size: Int
+            if !rewriteAll, let cachedSize = encodedDaySizes[day], rows == cachedDays[day] {
+                guard cachedSize <= remainingBytes else { break }
+                size = cachedSize
+            } else {
+                guard let data = encodedArchive(rows) else { return }
+                if data.count > remainingBytes {
+                    guard next.isEmpty else { break }
+                    rows = largestFittingSuffix(of: rows)
+                    guard !rows.isEmpty, let trimmed = encodedArchive(rows),
+                          trimmed.count <= remainingBytes else { break }
+                    next[day] = rows
+                    sizes[day] = trimmed.count
+                    writes[day] = trimmed
+                    break
                 }
-                return lhs.element.date < rhs.element.date
+                writes[day] = data
+                size = data.count
             }
+            next[day] = rows
+            sizes[day] = size
+            remainingCount -= rows.count
+            remainingBytes -= size
+        }
 
-        var sampleByMinute: [Int64: DashboardTelemetrySample] = [:]
-        for (_, sample) in sorted {
-            let bucket = Self.minuteBucket(for: sample.date)
-            if let existing = sampleByMinute[bucket], existing.date > sample.date {
-                continue
+        let removed = cachedDays.keys.filter { next[$0] == nil }
+        cachedDays = next
+        encodedDaySizes = sizes
+        guard rewriteAll || !writes.isEmpty || !removed.isEmpty, ensureDirectoryExists() else { return }
+        for (day, data) in writes {
+            try? data.write(to: segmentURL(for: day), options: .atomic)
+        }
+        if rewriteAll {
+            for url in segmentURLs() {
+                guard let day = dayIndex(from: url), next[day] != nil else {
+                    removeItemIfPresent(url)
+                    continue
+                }
             }
-            sampleByMinute[bucket] = sample
+        } else {
+            for day in removed { removeItemIfPresent(segmentURL(for: day)) }
         }
-
-        var constrained = sampleByMinute.values.sorted { $0.date < $1.date }
-        if constrained.count > maximumSampleCount {
-            constrained = Array(constrained.suffix(maximumSampleCount))
-        }
-        return constrainedToByteLimit(constrained)
-    }
-
-    private func constrainedToByteLimit(
-        _ samples: [DashboardTelemetrySample]
-    ) -> [DashboardTelemetrySample] {
-        guard hardByteLimit > 0, !samples.isEmpty else { return [] }
-
-        var grouped = Self.groupedByDay(samples)
-        var orderedDays = grouped.keys.sorted()
-        var sizes = encodedSizes(for: grouped)
-        var totalSize = sizes.values.reduce(0, +)
-
-        while totalSize > hardByteLimit, orderedDays.count > 1 {
-            let oldestDay = orderedDays.removeFirst()
-            grouped.removeValue(forKey: oldestDay)
-            totalSize -= sizes.removeValue(forKey: oldestDay) ?? 0
-        }
-
-        guard totalSize > hardByteLimit,
-              let remainingDay = orderedDays.first,
-              let daySamples = grouped[remainingDay]
-        else {
-            return orderedDays.flatMap { grouped[$0] ?? [] }
-        }
-
-        let fittingSuffix = largestFittingSuffix(of: daySamples)
-        return fittingSuffix
     }
 
     private func largestFittingSuffix(
@@ -279,57 +299,6 @@ actor DashboardHistoryStore: DashboardHistoryPersisting {
             }
         }
         return best
-    }
-
-    private func synchronizeAllSegments(
-        with samples: [DashboardTelemetrySample]
-    ) {
-        guard ensureDirectoryExists() else { return }
-
-        let grouped = Self.groupedByDay(samples)
-        let expectedDays = Set(grouped.keys)
-
-        for (day, daySamples) in grouped {
-            guard let data = encodedArchive(daySamples) else { continue }
-            try? data.write(to: segmentURL(for: day), options: .atomic)
-        }
-
-        for URL in segmentURLs() {
-            guard let day = dayIndex(from: URL), expectedDays.contains(day) else {
-                removeItemIfPresent(URL)
-                continue
-            }
-        }
-    }
-
-    private func synchronizeChangedSegments(
-        from previous: [DashboardTelemetrySample],
-        to next: [DashboardTelemetrySample]
-    ) {
-        guard ensureDirectoryExists() else { return }
-
-        let previousByDay = Self.groupedByDay(previous)
-        let nextByDay = Self.groupedByDay(next)
-        let changedDays = Set(previousByDay.keys).union(nextByDay.keys).filter {
-            previousByDay[$0] != nextByDay[$0]
-        }
-
-        for day in changedDays {
-            guard let samples = nextByDay[day], !samples.isEmpty else {
-                removeItemIfPresent(segmentURL(for: day))
-                continue
-            }
-            guard let data = encodedArchive(samples) else { continue }
-            try? data.write(to: segmentURL(for: day), options: .atomic)
-        }
-    }
-
-    private func encodedSizes(
-        for grouped: [Int64: [DashboardTelemetrySample]]
-    ) -> [Int64: Int] {
-        grouped.reduce(into: [:]) { result, entry in
-            result[entry.key] = encodedArchive(entry.value)?.count ?? Int.max
-        }
     }
 
     private func encodedArchive(
@@ -415,12 +384,6 @@ actor DashboardHistoryStore: DashboardHistoryPersisting {
 
     private static func dayIndex(for date: Date) -> Int64 {
         Int64(floor(date.timeIntervalSince1970 / (24 * 60 * 60)))
-    }
-
-    private static func groupedByDay(
-        _ samples: [DashboardTelemetrySample]
-    ) -> [Int64: [DashboardTelemetrySample]] {
-        Dictionary(grouping: samples, by: { dayIndex(for: $0.date) })
     }
 
     private static func isValid(_ sample: DashboardTelemetrySample) -> Bool {

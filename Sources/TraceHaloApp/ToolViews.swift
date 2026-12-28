@@ -545,6 +545,8 @@ private enum StartupFilter: String, CaseIterable, Identifiable {
 
 struct UninstallerView: View {
     @Environment(AppModel.self) private var model
+    var applicationReviewRequest: ApplicationReviewRequest? = nil
+    var onConsumeReviewRequest: (UInt) -> Void = { _ in }
     @Environment(\.locale) private var locale
     @State private var searchText = ""
     @State private var isShowingApplicationReview = false
@@ -560,6 +562,7 @@ struct UninstallerView: View {
     @State private var removalError: String?
     @State private var isOpeningVendorUninstaller = false
     @State private var vendorUninstallerError: String?
+    @State private var applicationOpenError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -573,6 +576,26 @@ struct UninstallerView: View {
         .foregroundStyle(CalmTheme.primaryText)
         .navigationTitle(localized("应用管理"))
         .task { await model.loadApplicationsIfNeeded() }
+        .task(id: model.isUninstallingApplication || isRequestingRemovalAuthorization
+            ? nil : applicationReviewRequest?.sequence) {
+            guard !model.isUninstallingApplication, !isRequestingRemovalAuthorization,
+                  let request = applicationReviewRequest else { return }
+            await model.loadApplicationsIfNeeded()
+            if !model.applications.contains(where: { $0.bundleURL.standardizedFileURL == request.url }) {
+                await model.loadApplicationsIfNeeded(force: true)
+            }
+            guard !Task.isCancelled, !model.isUninstallingApplication, !isRequestingRemovalAuthorization,
+                  applicationReviewRequest?.sequence == request.sequence else { return }
+            onConsumeReviewRequest(request.sequence)
+            if let application = model.applications.first(where: {
+                $0.bundleURL.standardizedFileURL == request.url
+            }) {
+                searchText = ""
+                openApplicationReview(application)
+            } else {
+                applicationOpenError = localized("应用不在应用管理支持的目录内，请在 Finder 中查看。")
+            }
+        }
         .task(id: model.applicationsLastLoadedAt, priority: .utility) {
             await model.loadApplicationSizes()
         }
@@ -591,6 +614,14 @@ struct UninstallerView: View {
         .sheet(isPresented: $isShowingApplicationReview, onDismiss: resetApplicationReview) {
             applicationReviewSheet
                 .environment(\.locale, locale)
+        }
+        .alert(localized("无法打开应用卸载选项"), isPresented: Binding(
+            get: { applicationOpenError != nil },
+            set: { if !$0 { applicationOpenError = nil } }
+        )) {
+            Button(localized("知道了"), role: .cancel) { }
+        } message: {
+            Text(applicationOpenError ?? "")
         }
     }
 

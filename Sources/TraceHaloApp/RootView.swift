@@ -119,10 +119,13 @@ struct RootView: View {
                     SidebarNavigationRow(destination: .dashboard) {
                         navigationRouter.navigate(to: .dashboard)
                     }
+                    SidebarNavigationRow(destination: .networkMonitor) {
+                        navigationRouter.navigate(to: .networkMonitor)
+                    }
                     SidebarDisclosureGroup(
                         title: "系统工具",
                         symbol: "wrench.and.screwdriver",
-                        destinations: [.optimizer, .uninstaller]
+                        destinations: SidebarLayout.systemToolDestinations
                     )
                     HardwareSidebarDisclosureGroup()
                     SidebarNavigationRow(destination: .report) {
@@ -195,9 +198,18 @@ struct RootView: View {
     private func destinationView(_ destination: AppDestination) -> some View {
         switch destination {
         case .dashboard: DashboardView()
+        case .networkMonitor: NetworkMonitorView()
         case .monitor: MonitorView()
         case .optimizer: OptimizerView()
-        case .uninstaller: UninstallerView()
+        case .uninstaller:
+            UninstallerView(
+                applicationReviewRequest: navigationRouter.applicationReviewRequest,
+                onConsumeReviewRequest: navigationRouter.consumeApplicationReviewRequest
+            )
+        case .largeFiles:
+            LargeFilesView(viewModel: model.largeFiles) { url in
+                navigationRouter.openApplicationReview(at: url)
+            }
         case .storage: StorageView()
         case .graphics: GraphicsView()
         case .inputDevices: InputDevicesView()
@@ -436,6 +448,7 @@ private struct SidebarNavigationRow: View {
 }
 
 enum SidebarLayout {
+    static let systemToolDestinations: [AppDestination] = [.optimizer, .uninstaller, .largeFiles]
     static let width: CGFloat = 184
     static let iconSize: CGFloat = 20
     static let itemSpacing: CGFloat = 10
@@ -469,8 +482,10 @@ enum SidebarLayout {
     ) -> (key: String, defaultValue: String) {
         switch destination {
         case .dashboard: ("sidebar.title.monitor", "实时监控")
+        case .networkMonitor: ("网络监控", "网络监控")
         case .optimizer: ("sidebar.title.optimizer", "启动优化")
         case .uninstaller: ("sidebar.title.uninstaller", "应用管理")
+        case .largeFiles: ("sidebar.title.largeFiles", "大文件与旧文件")
         case .inputDevices: ("sidebar.title.inputDevices", "键盘鼠标")
         case .report: ("sidebar.title.report", "报告")
         default: (destination.title, destination.title)

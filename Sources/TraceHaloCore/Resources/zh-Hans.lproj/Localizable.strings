@@ -270,3 +270,16 @@
 "data.retain.protectedContents" = "保留：此文件夹包含不能在此清理的候选项；可单独选择其他子项。";
 
 "uninstall.protectedDescendant" = "所选文件夹包含受保护的候选项，请单独选择其他子项：%@";
+
+/* Ordinary-file Trash operations */
+"mutation.fileTrash" = "将文件移到废纸篓";
+"fileTrash.invalidPath" = "文件路径无效，请重新扫描文件夹。";
+"fileTrash.outsideScope" = "文件不在已确认的扫描文件夹内。";
+"fileTrash.application" = "请在应用管理中卸载应用，不能在这里移除应用内部文件。";
+"fileTrash.protectedPath" = "此模块不能移除系统、Library 或废纸篓中的文件。";
+"fileTrash.notRegularFile" = "这里只能将普通文件移到废纸篓；条目发生变化时请重新扫描。";
+"fileTrash.changed" = "扫描后文件或所在文件夹发生了变化，请重新扫描后再移除。";
+"fileTrash.symlink" = "文件路径包含符号链接或已变化的文件夹，请重新扫描。";
+"fileTrash.package" = "不能在这里单独移除文稿包内部的文件。";
+"fileTrash.duplicate" = "所选条目包含重复文件或硬链接，请检查选择。";
+"fileTrash.notProcessed" = "前面的文件无法移到废纸篓，此文件尚未处理。";

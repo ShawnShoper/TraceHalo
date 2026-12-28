@@ -1,6 +1,23 @@
 import Foundation
 import TraceHaloCore
 
+extension AppModel {
+    func canShowStatusMetric(_ metric: MonitorMetric) -> Bool {
+        switch metric {
+        case .batteryCharge, .batteryHealth: PowerPresentationPolicy.isAvailable(in: snapshot)
+        default: true
+        }
+    }
+
+    /// Filter before taking the first visible item in compact mode. A saved
+    /// battery item on a desktop must not displace the network item after it.
+    var presentableStatusConfiguration: MonitorConfiguration {
+        var configuration = monitorConfiguration
+        configuration.statusBarComponents.removeAll { !canShowStatusMetric($0.metric) }
+        return configuration
+    }
+}
+
 enum MenuBarStatusLayout {
     static let minimumStatusItemWidth: CGFloat = 24
     static let statusItemHorizontalInset: CGFloat = 1
@@ -71,7 +88,10 @@ enum MenuBarStatusLayout {
     }
 
     private static func componentWidth(_ component: MonitorStatusBarComponent) -> CGFloat {
-        switch component.style {
+        if let network = component.network {
+            return NetworkStatusLayout(options: network, style: component.style).width
+        }
+        return switch component.style {
         case .miniChart:
             verticalLabelWidth + chartLabelSpacing + chartWidthWithPadding
         case .value:
@@ -83,5 +103,38 @@ enum MenuBarStatusLayout {
                 + labelContentSpacing
                 + valueWidth(for: component.metric)
         }
+    }
+}
+
+/// Reserve space for the selected format, never for the latest sample. This
+/// keeps adjacent status items still when the number of digits or unit changes.
+struct NetworkStatusLayout {
+    let stacked: Bool
+    let labelWidth: CGFloat
+    let valueWidth: CGFloat
+    let chartWidth: CGFloat
+    let width: CGFloat
+    let spacing: CGFloat = 2
+    let columnSpacing: CGFloat = 7
+
+    init(options: NetworkStatusOptions, style: MonitorStatusBarComponentStyle) {
+        stacked = options.direction == .both && options.layout == .stacked
+        switch options.labels {
+        case .arrows: labelWidth = stacked ? 8 : 11
+        case .abbreviations: labelWidth = stacked ? 14 : 18
+        case .custom:
+            let upload = options.direction == .download ? 0 : options.uploadLabel.count
+            let download = options.direction == .upload ? 0 : options.downloadLabel.count
+            let count = min(4, max(1, upload, download))
+            labelWidth = CGFloat(count) * (stacked ? 10 : 12)
+        }
+        valueWidth = switch options.unit {
+        case .automatic: stacked ? 37 : 55
+        case .kilobytes: stacked ? 56 : 78
+        case .megabytes, .megabits: stacked ? 48 : 65
+        }
+        chartWidth = style == .miniChart ? (stacked ? 26 : 34) : 0
+        let rowWidth = labelWidth + spacing + valueWidth + (chartWidth > 0 ? spacing + chartWidth : 0)
+        width = options.direction == .both && !stacked ? 2 * rowWidth + columnSpacing : rowWidth
     }
 }
