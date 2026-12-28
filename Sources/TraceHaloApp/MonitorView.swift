@@ -58,16 +58,59 @@ enum MonitorWorkspaceLayout {
     }
 }
 
+struct StatusSegmentedPicker<Selection: Hashable>: View {
+    let label: String
+    @Binding var selection: Selection
+    let choices: [(Selection, String)]
+    var height: CGFloat = 22
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(choices, id: \.0) { choice, title in
+                let selected = choice == selection
+                Button {
+                    selection = choice
+                } label: {
+                    Text(verbatim: title)
+                        .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                        .lineLimit(1)
+                        .foregroundStyle(selected ? Color.white : CalmTheme.secondaryText)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .background(
+                    selected ? CalmTheme.primaryAction : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .frame(height: height)
+        .padding(2)
+        .background(CalmTheme.controlBackground, in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8).strokeBorder(CalmTheme.hairline)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(label)
+    }
+}
+
 struct MonitorView: View {
     @Environment(AppModel.self) private var model
     @Environment(AppNavigationRouter.self) private var navigationRouter
     @Environment(\.locale) private var locale
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var showsAdvancedStatusConfiguration = false
-    @State private var selectedTab: MonitorConfigurationTab = .modules
+    @State private var selectedTab: MonitorConfigurationTab
     @State private var selectedModule: MonitorModule = .cpuAndGPU
     @State private var selectedPreviewSection: MenuBarDashboardSection? = .cpu
     @State private var showsCompactPreview = false
+
+    init(initialTab: MonitorConfigurationTab = .modules) {
+        _selectedTab = State(initialValue: initialTab)
+    }
 
     var body: some View {
         menuBarWorkspace
@@ -484,20 +527,23 @@ struct MonitorView: View {
 
     private var statusBarLayoutCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 16) {
+            HStack(spacing: 8) {
                 SectionTitle(
                     title: text("菜单栏状态区", "Menu Bar Status Area"),
-                    subtitle: text(
-                        "参考 Sensei 的紧凑信息布局，可实时预览并自由定制",
-                        "Preview and customize a compact status layout inspired by Sensei"
-                    ),
                     symbol: "menubar.rectangle"
                 )
-                Spacer()
-                statusBarModePicker(width: 230)
+                StatusSegmentedPicker(
+                    label: text("菜单栏显示模式", "Menu bar display mode"),
+                    selection: model.binding(\.monitorConfiguration).statusBarLayoutMode,
+                    choices: MonitorStatusBarLayoutMode.allCases.map { ($0, modeTitle($0)) },
+                    height: 28
+                )
+                .frame(width: 210)
             }
 
             statusBarPreview
+
+            NetworkStatusSettings()
 
             menuBarPopoverOpacityControl
 
@@ -535,14 +581,14 @@ struct MonitorView: View {
                         .font(.caption)
                         .foregroundStyle(CalmTheme.secondaryText)
 
-                    HStack(spacing: 10) {
-                        Text(text("显示", "Show")).frame(width: 34, alignment: .leading)
-                        Text(text("标签", "Label")).frame(width: 72, alignment: .leading)
-                        Text(text("显示内容", "Metric")).frame(width: 190, alignment: .leading)
-                        Text(text("样式", "Style")).frame(width: 105, alignment: .leading)
-                        Spacer()
-                        Text(text("顺序", "Order")).frame(width: 68, alignment: .center)
-                        Text(text("移除", "Remove")).frame(width: 34, alignment: .center)
+                    HStack(spacing: 6) {
+                        Text(text("显示", "Show")).frame(width: 32, alignment: .leading)
+                        Text(text("标签", "Label")).frame(width: 40, alignment: .leading)
+                        Text(text("显示内容", "Metric")).frame(maxWidth: .infinity, alignment: .leading)
+                        Text(text("样式", "Style")).frame(width: 98, alignment: .leading)
+                        Text(text("顺序", "Order")).frame(width: 44)
+                        Image(systemName: "minus.circle").frame(width: 22)
+                            .accessibilityLabel(text("移除", "Remove"))
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(CalmTheme.secondaryText)
@@ -569,7 +615,7 @@ struct MonitorView: View {
                             Label(text("添加显示内容", "Add Metric"), systemImage: "plus")
                         }
                         .menuStyle(.borderlessButton)
-                        .disabled(model.monitorConfiguration.statusBarComponents.count >= 8)
+                        .disabled(model.monitorConfiguration.statusBarComponents.count >= MonitorConfiguration.maximumStatusBarComponents)
 
                         Spacer()
 
@@ -630,13 +676,14 @@ struct MonitorView: View {
                     .font(.caption)
                     .foregroundStyle(CalmTheme.secondaryText)
             }
-            .frame(width: 250, alignment: .leading)
+            .frame(maxWidth: 250, alignment: .leading)
 
             Slider(
                 value: menuBarPopoverOpacityBinding,
                 in: MonitorConfiguration.minimumMenuBarPopoverOpacity...MonitorConfiguration.maximumMenuBarPopoverOpacity,
                 step: 0.05
             )
+            .frame(minWidth: 80)
             .disabled(reduceTransparency)
             .accessibilityLabel(text("菜单栏窗口不透明度", "Menu window opacity"))
             .accessibilityValue("\(reduceTransparency ? 100 : percentage)%")
@@ -679,11 +726,18 @@ struct MonitorView: View {
                     .foregroundStyle(CalmTheme.tertiaryText)
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                MenuBarStatusStrip()
-                    .environment(model)
-                    .padding(.horizontal, 10)
-                    .frame(height: 30)
+            ScrollViewReader { proxy in
+                let network = MenuBarStatusLayout.displayedComponents(in: model.presentableStatusConfiguration)
+                    .first { $0.network != nil }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    MenuBarStatusStrip()
+                        .environment(model)
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                }
+                .onChange(of: network, initial: true) { _, current in
+                    if let current { proxy.scrollTo(current.id, anchor: .center) }
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -694,42 +748,6 @@ struct MonitorView: View {
         }
         .padding(12)
         .background(CalmTheme.controlBackground.opacity(0.72), in: RoundedRectangle(cornerRadius: 10))
-    }
-
-    private func statusBarModePicker(width: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            ForEach(MonitorStatusBarLayoutMode.allCases, id: \.self) { mode in
-                Button {
-                    model.monitorConfiguration.statusBarLayoutMode = mode
-                } label: {
-                    Text(modeTitle(mode))
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(
-                            model.monitorConfiguration.statusBarLayoutMode == mode
-                                ? Color.white
-                                : CalmTheme.secondaryText
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .background(
-                    model.monitorConfiguration.statusBarLayoutMode == mode
-                        ? CalmTheme.primaryAction
-                        : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                )
-            }
-        }
-        .frame(width: width, height: 28)
-        .padding(2)
-        .background(CalmTheme.controlBackground.opacity(0.8), in: RoundedRectangle(cornerRadius: 8))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(CalmTheme.hairline)
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(text("菜单栏显示模式", "Menu bar display mode"))
     }
 
     private func modeTitle(_ mode: MonitorStatusBarLayoutMode) -> String {
@@ -743,8 +761,11 @@ struct MonitorView: View {
     private func statusBarComponentRow(at index: Int) -> some View {
         let configuration = model.binding(\.monitorConfiguration)
         let component = configuration.statusBarComponents[index]
-        let displayTitle = component.wrappedValue.localizedDisplayTitle(locale: locale)
-        return HStack(spacing: 10) {
+        let isNetwork = component.wrappedValue.network != nil
+        let displayTitle = isNetwork
+            ? text("网络上下行", "Network Speed")
+            : component.wrappedValue.localizedDisplayTitle(locale: locale)
+        return HStack(spacing: 6) {
             Toggle(
                 format("显示 %@", "Show %@", displayTitle),
                 isOn: component.isVisible
@@ -752,41 +773,50 @@ struct MonitorView: View {
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.mini)
+                .frame(width: 32)
                 .accessibilityLabel(format(
                     "在菜单栏显示 %@",
                     "Show %@ in the menu bar",
                     displayTitle
                 ))
 
-            TextField(text("标题", "Label"), text: component.title)
-                .textFieldStyle(.plain)
-                .font(.callout.weight(.medium))
-                .frame(width: 72)
+            if isNetwork {
+                Label(displayTitle, systemImage: "arrow.up.arrow.down")
+                    .font(.callout.weight(.medium))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                TextField(text("标题", "Label"), text: component.title)
+                    .textFieldStyle(.plain)
+                    .font(.callout.weight(.medium))
+                    .frame(width: 40)
 
-            Picker(text("指标", "Metric"), selection: component.metric) {
-                ForEach(presentableMetrics(including: component.wrappedValue.metric)) { metric in
-                    Text(metric.localizedTitle(locale: locale)).tag(metric)
+                Picker(text("指标", "Metric"), selection: component.metric) {
+                    ForEach(presentableMetrics(including: component.wrappedValue.metric)) { metric in
+                        Text(metric.localizedTitle(locale: locale)).tag(metric)
+                    }
                 }
+                .labelsHidden()
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             }
-            .labelsHidden()
-            .frame(width: 190)
 
             Picker(text("样式", "Style"), selection: component.style) {
                 Text(text("数值", "Value")).tag(MonitorStatusBarComponentStyle.value)
-                Text(text("迷你图", "Mini Chart")).tag(MonitorStatusBarComponentStyle.miniChart)
-                Text(text("量表", "Gauge")).tag(MonitorStatusBarComponentStyle.verticalGaugeValue)
+                if isNetwork {
+                    Text(text("数值和迷你图", "Value + Chart")).tag(MonitorStatusBarComponentStyle.miniChart)
+                } else {
+                    Text(text("迷你图", "Mini Chart")).tag(MonitorStatusBarComponentStyle.miniChart)
+                    Text(text("量表", "Gauge")).tag(MonitorStatusBarComponentStyle.verticalGaugeValue)
+                }
             }
             .labelsHidden()
-            .frame(width: 105)
-
-            Spacer()
+            .frame(width: 98, alignment: .leading)
 
             reorderButtons(index: index, count: model.monitorConfiguration.statusBarComponents.count) {
                 model.monitorConfiguration.statusBarComponents.swapAt(index, index - 1)
             } moveDown: {
                 model.monitorConfiguration.statusBarComponents.swapAt(index, index + 1)
             }
-            .frame(width: 68)
+            .frame(width: 44)
 
             Button {
                 model.monitorConfiguration.statusBarComponents.remove(at: index)
@@ -795,7 +825,7 @@ struct MonitorView: View {
             }
             .buttonStyle(.borderless)
             .foregroundStyle(CalmTheme.secondaryText)
-            .frame(width: 34)
+            .frame(width: 22)
             .disabled(model.monitorConfiguration.statusBarComponents.count <= 1)
             .help(text("移除该菜单栏指标", "Remove this menu bar metric"))
             .accessibilityLabel(format(
@@ -804,23 +834,21 @@ struct MonitorView: View {
                 displayTitle
             ))
         }
+        .controlSize(.small)
+        .lineLimit(1)
     }
 
     private var estimatedStatusBarWidth: Int {
-        var configuration = model.monitorConfiguration
-        configuration.statusBarComponents = presentableStatusBarComponentIndices.map {
-            model.monitorConfiguration.statusBarComponents[$0]
-        }
-        return Int(MenuBarStatusLayout.estimatedStatusItemWidth(for: configuration))
+        Int(MenuBarStatusLayout.estimatedStatusItemWidth(for: model.presentableStatusConfiguration))
     }
 
     private var presentableMonitorMetrics: [MonitorMetric] {
-        MonitorMetric.allCases.filter(isMonitorMetricPresentable)
+        MonitorMetric.allCases.filter { model.canShowStatusMetric($0) }
     }
 
     private var presentableStatusBarComponentIndices: [Int] {
         model.monitorConfiguration.statusBarComponents.indices.filter { index in
-            isMonitorMetricPresentable(
+            model.canShowStatusMetric(
                 model.monitorConfiguration.statusBarComponents[index].metric
             )
         }
@@ -831,17 +859,8 @@ struct MonitorView: View {
         return metrics.contains(selected) ? metrics : [selected] + metrics
     }
 
-    private func isMonitorMetricPresentable(_ metric: MonitorMetric) -> Bool {
-        switch metric {
-        case .batteryCharge, .batteryHealth:
-            PowerPresentationPolicy.isAvailable(in: model.snapshot)
-        default:
-            true
-        }
-    }
-
     private func addStatusBarComponent(_ metric: MonitorMetric) {
-        guard model.monitorConfiguration.statusBarComponents.count < 8 else { return }
+        guard model.monitorConfiguration.statusBarComponents.count < MonitorConfiguration.maximumStatusBarComponents else { return }
         model.monitorConfiguration.statusBarComponents.append(
             MonitorStatusBarComponent(
                 style: defaultStatusBarStyle(for: metric),

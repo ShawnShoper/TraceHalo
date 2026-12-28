@@ -6,6 +6,21 @@ import XCTest
 @testable import TraceHaloApp
 
 final class MainWindowAndSidebarLayoutTests: XCTestCase {
+    override func setUp() async throws {
+        try await super.setUp()
+        await MainActor.run {
+            XCTAssertTrue(InMemoryTestApplicationLifecycle.prepareForTest())
+        }
+    }
+
+    override func tearDown() async throws {
+        await MainActor.run {
+            XCTAssertTrue(InMemoryTestApplicationLifecycle.finishTest())
+        }
+        await Task.yield()
+        try await super.tearDown()
+    }
+
     @MainActor
     func testEarlyActivationIsReplayedWhenSceneBridgeBecomesAvailable() {
         let application = NSApplication.shared
@@ -137,10 +152,12 @@ final class MainWindowAndSidebarLayoutTests: XCTestCase {
     func testClosedSceneIsRecreatedInsteadOfOrderingItsOldWindowFront() {
         let application = NSApplication.shared
         let previousPolicy = application.activationPolicy()
-        let controller = MenuBarStatusItemController(model: AppModel(), navigationRouter: AppNavigationRouter())
+        let router = AppNavigationRouter()
+        let controller = MenuBarStatusItemController(model: AppModel(), navigationRouter: router)
         let oldWindow = makeRecoveryTestWindow()
         controller.registerMainWindow(oldWindow)
         oldWindow.close()
+        XCTAssertFalse(router.isMainWindowPresented)
         let replacement = makeRecoveryTestWindow(identifier: "SwiftUI.recreated.main")
         controller.setOpenMainWindowAction { [weak controller] in controller?.registerMainWindow(replacement) }
         defer {
@@ -153,6 +170,38 @@ final class MainWindowAndSidebarLayoutTests: XCTestCase {
 
         XCTAssertFalse(oldWindow.isVisible)
         XCTAssertTrue(replacement.isVisible)
+        XCTAssertTrue(router.isMainWindowPresented)
+    }
+
+    @MainActor
+    func testDashboardSuspensionIsScopedToTheRegisteredMainWindow() {
+        let router = AppNavigationRouter(destination: .dashboard)
+        let model = AppModel()
+        model.showMenuBarSummary = true
+        let controller = MenuBarStatusItemController(model: model, navigationRouter: router)
+        let window = makeRecoveryTestWindow(identifier: "SwiftUI.generated.main")
+        let other = makeRecoveryTestWindow(identifier: "settings")
+        defer {
+            other.close()
+            window.close()
+        }
+        controller.registerMainWindow(window)
+        router.openMonitor(.live(.cpu))
+        let request = router.dashboardSectionRequest
+        other.close()
+        XCTAssertTrue(router.isMainWindowPresented)
+
+        window.close()
+        // A delayed representable update can register the closed scene again.
+        controller.registerMainWindow(window)
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: other)
+        XCTAssertFalse(router.isMainWindowPresented)
+        XCTAssertTrue(model.showMenuBarSummary)
+        XCTAssertEqual(router.destination, .dashboard)
+        XCTAssertEqual(router.dashboardSectionRequest, request)
+
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+        XCTAssertTrue(router.isMainWindowPresented)
     }
 
     @MainActor
@@ -178,7 +227,7 @@ final class MainWindowAndSidebarLayoutTests: XCTestCase {
     func testDockReopenRestoresEvenWhenAppKitReportsAVisibleWindow() {
         let application = NSApplication.shared
         let previousPolicy = application.activationPolicy()
-        let delegate = TraceHaloApplicationDelegate()
+        let delegate = TraceHaloApplicationDelegate(mainWindowActivationPolicy: .accessory)
         let window = makeRecoveryTestWindow()
         window.orderFront(nil)
         var openCount = 0
@@ -196,7 +245,7 @@ final class MainWindowAndSidebarLayoutTests: XCTestCase {
     }
 
     @MainActor
-    func testReopeningRestoresMinimizedWindowAndRegularActivationPolicy() {
+    func testReopeningRestoresMinimizedWindowWithoutPuttingTestHostInDock() {
         let application = NSApplication.shared
         let previousPolicy = application.activationPolicy()
         let controller = MenuBarStatusItemController(model: AppModel(), navigationRouter: AppNavigationRouter())
@@ -213,7 +262,7 @@ final class MainWindowAndSidebarLayoutTests: XCTestCase {
 
         XCTAssertFalse(window.isMiniaturized)
         XCTAssertTrue(window.isVisible)
-        XCTAssertEqual(application.activationPolicy(), .regular)
+        XCTAssertEqual(application.activationPolicy(), .accessory)
         XCTAssertTrue(window.collectionBehavior.contains(.moveToActiveSpace))
     }
 
@@ -1070,8 +1119,8 @@ final class MainWindowAndSidebarLayoutTests: XCTestCase {
         let expectations: [(URL, String, String, String)] = [
             (
                 packageRoot.appendingPathComponent("Resources/Info.plist"),
-                "0.2.2",
-                "46",
+                "0.2.3",
+                "62",
                 "Beta"
             ),
             (

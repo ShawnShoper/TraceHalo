@@ -24,6 +24,16 @@ struct DashboardView: View {
     @State private var expandedSection: MenuBarDashboardSection = .cpu
 
     var body: some View {
+        // Keep the user's selection, but detach the live charts while closed.
+        // Menu-bar views and the sampling services have their own lifetimes.
+        if navigationRouter.isMainWindowPresented {
+            dashboardContent
+        } else {
+            Color.clear
+        }
+    }
+
+    private var dashboardContent: some View {
         GeometryReader { proxy in
             ScrollViewReader { scroll in
                 ScrollView {
@@ -208,6 +218,14 @@ struct DashboardView: View {
                 Label(localized(metric.detailTitle), systemImage: resourceContent(for: metric).symbol)
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
+                if metric == .network {
+                    Button {
+                        navigationRouter.navigate(to: .networkMonitor)
+                    } label: {
+                        Label(localized("打开网络监控"), systemImage: "arrow.up.right.square")
+                    }
+                    .buttonStyle(.link)
+                }
                 Button {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
                         expandedResource = nil
@@ -904,7 +922,7 @@ private enum DashboardResource: String, CaseIterable, Identifiable {
         case .memory: "内存明细"
         case .gpu: "图形详情"
         case .storage: "磁盘明细"
-        case .network: "网络接口"
+        case .network: "流量与网络接口"
         case .cooling: "传感器明细"
         case .battery: "电池与电源"
         }

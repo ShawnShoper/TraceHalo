@@ -270,3 +270,16 @@
 "data.retain.protectedContents" = "Kept: this folder contains a protected finding. Choose its other children individually.";
 
 "uninstall.protectedDescendant" = "The selected folder contains a protected finding. Choose its other children individually: %@";
+
+/* Ordinary-file Trash operations */
+"mutation.fileTrash" = "move files to the Trash";
+"fileTrash.invalidPath" = "The file path is invalid. Scan the folder again.";
+"fileTrash.outsideScope" = "The file is outside its confirmed scan folder.";
+"fileTrash.application" = "Use Application Management to uninstall apps; their contents cannot be removed here.";
+"fileTrash.protectedPath" = "System, Library, and Trash files cannot be removed from this module.";
+"fileTrash.notRegularFile" = "Only ordinary files can be moved to the Trash here. Scan again if the item changed.";
+"fileTrash.changed" = "The file or its folder changed after the scan. Scan again before removing it.";
+"fileTrash.symlink" = "The file path contains a symbolic link or a changed folder. Scan again.";
+"fileTrash.package" = "Files inside a document package cannot be removed individually here.";
+"fileTrash.duplicate" = "The selection includes duplicate files or hard links. Review the selection.";
+"fileTrash.notProcessed" = "Not processed because an earlier file could not be moved.";

@@ -4,6 +4,56 @@ import XCTest
 @testable import TraceHaloCore
 
 final class ProcessOutputReaderTests: XCTestCase {
+    func testReleasesChildAndPipeOnWorkerWithoutRunningItsRunLoop() {
+        let finished = expectation(description: "Worker checked its finished child")
+        Thread.detachNewThread {
+            defer { finished.fulfill() }
+            weak var child: Process?
+            weak var pipe: Pipe?
+            weak var reader: FileHandle?
+            weak var writer: FileHandle?
+            do {
+                try autoreleasepool {
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+                    _ = try ProcessOutputReader.read(from: process, timeout: 2)
+                    let output = try XCTUnwrap(process.standardOutput as? Pipe)
+                    child = process
+                    pipe = output
+                    reader = output.fileHandleForReading
+                    writer = output.fileHandleForWriting
+                }
+            } catch {
+                XCTFail("Failed to run test child: \(error)")
+                return
+            }
+
+            // Let an asynchronous termination handler finish without draining
+            // this thread's run loop or releasing its state by exiting it.
+            let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+            while (child != nil || pipe != nil || reader != nil || writer != nil),
+                  ContinuousClock.now < deadline {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            XCTAssertNil(child)
+            XCTAssertNil(pipe)
+            XCTAssertNil(reader)
+            XCTAssertNil(writer)
+        }
+        wait(for: [finished], timeout: 5)
+    }
+
+    func testRetainsAnExplicitTerminationHandler() throws {
+        let terminated = expectation(description: "Caller received exit status")
+        let process = command("exit 0")
+        process.terminationHandler = { completed in
+            XCTAssertEqual(completed.terminationStatus, 0)
+            terminated.fulfill()
+        }
+        _ = try ProcessOutputReader.read(from: process, timeout: 2)
+        wait(for: [terminated], timeout: 2)
+    }
+
     func testReadsSuccessfulOutput() throws {
         let process = command("printf 'storage-info'")
         let output = try ProcessOutputReader.read(from: process, timeout: 2)

@@ -130,29 +130,47 @@ final class MenuBarPerformanceGateTests: XCTestCase {
         )
     }
 
-    func testPopoverPresentationRetainsMountedDashboardAcrossOrdinaryDismissal() {
-        var presentation = MenuBarPopoverPresentation()
+    @MainActor
+    func testPopoverPresentationAdvancesOnlyOnANewOpening() {
+        let presentation = MenuBarPopoverPresentation()
 
         XCTAssertFalse(presentation.isPresented)
-        XCTAssertFalse(presentation.shouldMountDashboard)
         XCTAssertEqual(presentation.presentationID, 0)
 
         XCTAssertTrue(presentation.present())
-        XCTAssertTrue(presentation.shouldMountDashboard)
+        XCTAssertTrue(presentation.isPresented)
         XCTAssertEqual(presentation.presentationID, 1)
         XCTAssertFalse(presentation.present(), "已打开时重复点击不能重复挂载完整 Dashboard")
         XCTAssertEqual(presentation.presentationID, 1)
 
         XCTAssertTrue(presentation.dismiss())
         XCTAssertFalse(presentation.isPresented)
-        XCTAssertTrue(
-            presentation.shouldMountDashboard,
-            "普通关闭后应保留已经挂载的 Dashboard 树供下次复用"
-        )
+        XCTAssertEqual(presentation.presentationID, 1)
         XCTAssertFalse(presentation.dismiss(), "隐藏态重复关闭必须无副作用")
 
         XCTAssertTrue(presentation.present())
         XCTAssertEqual(presentation.presentationID, 2)
+    }
+
+    @MainActor
+    func testHiddenDashboardDisablesChildAnimationsUntilReopened() {
+        let presentation = MenuBarPopoverPresentation()
+        func transaction(disabled: Bool = false) -> Transaction {
+            var transaction = Transaction(animation: .default)
+            transaction.disablesAnimations = disabled
+            presentation.configureDashboardTransaction(&transaction)
+            return transaction
+        }
+
+        presentation.present()
+        XCTAssertFalse(transaction().disablesAnimations)
+        XCTAssertNil(transaction().animation)
+        presentation.dismiss()
+        XCTAssertTrue(transaction().disablesAnimations)
+        XCTAssertNil(transaction().animation)
+        presentation.present()
+        XCTAssertFalse(transaction().disablesAnimations)
+        XCTAssertTrue(transaction(disabled: true).disablesAnimations)
     }
 
     func testStatusItemOpensOnMouseDownWithoutWaitingForMouseUp() {
@@ -161,7 +179,7 @@ final class MenuBarPerformanceGateTests: XCTestCase {
     }
 
     @MainActor
-    func testUnstartedControllerHasNoHiddenDashboardMounted() {
+    func testUnstartedControllerHasNoPopoverHost() {
         let controller = MenuBarStatusItemController(
             model: AppModel(),
             navigationRouter: AppNavigationRouter(destination: .dashboard)
@@ -169,7 +187,7 @@ final class MenuBarPerformanceGateTests: XCTestCase {
 
         let snapshot = controller.performanceSnapshot
         XCTAssertFalse(snapshot.isPresented)
-        XCTAssertFalse(snapshot.isDashboardMounted)
+        XCTAssertFalse(snapshot.isHostingViewMounted)
         XCTAssertEqual(snapshot.presentationCount, 0)
         XCTAssertEqual(snapshot.totalContentSizeChangeCount, 0)
     }
@@ -216,6 +234,7 @@ final class MenuBarPerformanceGateTests: XCTestCase {
         guard await waitForPopoverDismissal(controller) else { return }
 
         for iteration in 1...20 {
+            XCTAssertTrue(controller.performanceSnapshot.isHostingViewMounted)
             XCTAssertTrue(
                 controller.showPopover(),
                 "第 \(iteration) 次热打开菜单栏弹窗必须成功"
@@ -224,8 +243,9 @@ final class MenuBarPerformanceGateTests: XCTestCase {
 
             let geometry = try XCTUnwrap(
                 controller.popoverGeometrySnapshot,
-                "第 \(iteration) 次热打开必须复用已挂载的 Dashboard"
+                "第 \(iteration) 次热打开必须保留 Dashboard 宿主"
             )
+            XCTAssertEqual(geometry.hostingViewID, baseline.hostingViewID)
             assertCollapsedPopoverGeometry(geometry, iteration: iteration)
             assertHorizontalPopoverGeometry(
                 geometry,

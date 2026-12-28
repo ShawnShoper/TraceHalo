@@ -187,6 +187,24 @@ public enum MonitorStatusBarLayoutMode: String, CaseIterable, Codable, Identifia
     public var id: String { rawValue }
 }
 
+public struct NetworkStatusOptions: Codable, Equatable, Sendable {
+    public enum Direction: String, Codable, Sendable { case both, upload, download }
+    public enum Layout: String, Codable, Sendable { case stacked, inline }
+    public enum Labels: String, Codable, Sendable { case arrows, abbreviations, custom }
+    public enum Unit: String, Codable, Sendable { case automatic, kilobytes, megabytes, megabits }
+
+    public var direction: Direction = .both
+    public var layout: Layout = .stacked
+    public var labels: Labels = .arrows
+    public var uploadLabel = ""
+    public var downloadLabel = ""
+    public var unit: Unit = .automatic
+    /// BSD interface name, or nil for the dashboard's active hardware total.
+    public var interfaceName: String?
+
+    public init() {}
+}
+
 public struct MonitorStatusBarComponent: Identifiable, Codable, Equatable, Sendable {
     public var id: UUID
     public var style: MonitorStatusBarComponentStyle
@@ -194,6 +212,15 @@ public struct MonitorStatusBarComponent: Identifiable, Codable, Equatable, Senda
     public var title: String
     public var accentHex: String
     public var isVisible: Bool
+    /// Absent on existing single-metric components, including legacy RX and TX.
+    public var network: NetworkStatusOptions?
+
+    public static var networkRates: Self {
+        // Keep a readable single-rate fallback for versions unaware of the extra options.
+        var component = Self(style: .value, metric: .networkReceived, title: "NET")
+        component.network = NetworkStatusOptions()
+        return component
+    }
 
     public init(
         id: UUID = UUID(),
@@ -265,6 +292,7 @@ public struct MonitorConfiguration: Codable, Equatable, Sendable {
     public static let minimumMenuBarPopoverOpacity = 0.70
     public static let maximumMenuBarPopoverOpacity = 1.00
     public static let defaultMenuBarPopoverOpacity = 0.90
+    public static let maximumStatusBarComponents = 8
 
     public var isCombined: Bool
     public var panels: [MonitorPanel]
@@ -403,8 +431,15 @@ public struct MonitorConfiguration: Codable, Equatable, Sendable {
             metric: .temperature,
             title: "CPU",
             accentHex: "78D993"
-        )
+        ),
+        .networkRates
     ]
+
+    public mutating func addNetworkStatus() {
+        guard statusBarComponents.count < Self.maximumStatusBarComponents,
+              !statusBarComponents.contains(where: { $0.network != nil }) else { return }
+        statusBarComponents.append(.networkRates)
+    }
 
     public static let defaultModulePreferences = MonitorModule.allCases.map {
         MonitorModulePreference(module: $0)

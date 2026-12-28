@@ -17,10 +17,6 @@ private func preferredStorageVolume(in volumes: [StorageVolume]) -> StorageVolum
         ?? volumes.first
 }
 
-private func sumIfAvailable(_ values: [Double]) -> Double? {
-    values.isEmpty ? nil : values.reduce(0, +)
-}
-
 private struct MenuNetworkProjection {
     let services: [NetworkInterfaceState]
     let totalReceivedRate: Double?
@@ -87,10 +83,29 @@ enum MenuBarDashboardPresentationMode: Equatable {
     case popover
     case embeddedPreview
     case inlineDetails(MenuBarDashboardSection)
+
+    func metricTransition(reduceMotion: Bool) -> ContentTransition {
+        // Rolling digits on every sample retain glyph bitmaps even after the
+        // popover closes. Keep chart and interaction animations independent.
+        self == .popover || reduceMotion ? .identity : .numericText()
+    }
 }
 
 private extension EnvironmentValues {
     @Entry var inlineMonitorDetails = false
+    @Entry var menuMetricTransition: ContentTransition = .identity
+}
+
+private struct MenuMetricTransition: ViewModifier {
+    @Environment(\.menuMetricTransition) private var transition
+    let value: String
+    let duration: TimeInterval
+
+    func body(content: Content) -> some View {
+        content
+            .contentTransition(transition)
+            .animation(transition == .identity ? nil : .easeOut(duration: duration), value: value)
+    }
 }
 
 enum MenuBarRecencyLabel {
@@ -609,7 +624,12 @@ struct MenuBarStatusStrip: View {
             }
 
             ForEach(displayedComponents) { component in
-                componentView(component)
+                if let options = component.network {
+                    NetworkStatusView(options: options, style: component.style)
+                        .id(component.id)
+                } else {
+                    componentView(component)
+                }
             }
         }
         .padding(.horizontal, 1)
@@ -628,19 +648,11 @@ struct MenuBarStatusStrip: View {
     }
 
     private var displayedComponents: [MonitorStatusBarComponent] {
-        MenuBarStatusLayout.displayedComponents(in: model.monitorConfiguration)
-            .filter { component in
-                switch component.metric {
-                case .batteryCharge, .batteryHealth:
-                    PowerPresentationPolicy.isAvailable(in: model.snapshot)
-                default:
-                    true
-                }
-            }
+        MenuBarStatusLayout.displayedComponents(in: model.presentableStatusConfiguration)
     }
 
     private var shouldShowStatusIcon: Bool {
-        MenuBarStatusLayout.showsStatusIcon(in: model.monitorConfiguration)
+        MenuBarStatusLayout.showsStatusIcon(in: model.presentableStatusConfiguration)
     }
 
     @ViewBuilder
@@ -689,7 +701,13 @@ struct MenuBarStatusStrip: View {
     private var accessibilitySummary: String {
         guard !displayedComponents.isEmpty else { return "TraceHalo" }
         let metrics = displayedComponents.map { component in
-            "\(component.localizedDisplayTitle(locale: locale)) \(statusValue(for: component.metric))"
+            if let options = component.network {
+                let reading = model.networkReading(interfaceName: options.interfaceName)
+                return options.rows(for: reading, locale: locale).map { row in
+                    "\(row.metric.localizedTitle(locale: locale)) \(row.value)"
+                }.joined(separator: " · ")
+            }
+            return "\(component.localizedDisplayTitle(locale: locale)) \(statusValue(for: component.metric))"
         }
         .joined(separator: MenuMonitorLocalization.string("，", english: ", ", locale: locale))
         return MenuMonitorLocalization.format(
@@ -751,8 +769,8 @@ struct MenuBarStatusStrip: View {
         case .storageUsed: rootVolume.map { $0.usedFraction * 100 }
         case .temperature: snapshot.cpu.temperatureCelsius
         case .fanSpeed: snapshot.cooling.fans.first.map { Double($0.currentRPM) }
-        case .networkReceived: sumIfAvailable(snapshot.networkInterfaces.compactMap(\.receivedBytesPerSecond))
-        case .networkSent: sumIfAvailable(snapshot.networkInterfaces.compactMap(\.sentBytesPerSecond))
+        case .networkReceived: model.networkReading().receivedBytesPerSecond
+        case .networkSent: model.networkReading().sentBytesPerSecond
         case .batteryCharge: snapshot.battery.chargePercent
         case .batteryHealth, .uptime: nil
         }
@@ -812,7 +830,7 @@ private struct StatusBarVerticalGauge: View {
     }
 }
 
-private struct StatusBarAreaChart: View {
+struct StatusBarAreaChart: View {
     let values: [Double]
     let ceiling: Double?
     let maximumBarCount: Int
@@ -867,6 +885,7 @@ struct MonitorResourceDetails: View {
 
 struct MenuBarDashboardView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(AppNavigationRouter.self) private var navigationRouter
     @Environment(\.openWindow) private var openWindow
     @Environment(\.locale) private var locale
@@ -915,11 +934,14 @@ struct MenuBarDashboardView: View {
     }
 
     var body: some View {
-        if case let .inlineDetails(section) = presentationMode {
-            inlineDetails(section)
-        } else {
-            dashboardBody
+        Group {
+            if case let .inlineDetails(section) = presentationMode {
+                inlineDetails(section)
+            } else {
+                dashboardBody
+            }
         }
+        .environment(\.menuMetricTransition, presentationMode.metricTransition(reduceMotion: reduceMotion))
     }
 
     private var dashboardBody: some View {
@@ -1715,7 +1737,7 @@ struct MenuBarDashboardView: View {
 
     private func inlineDetails(_ section: MenuBarDashboardSection) -> some View {
         let networkProjection = section == .network
-            ? makeNetworkProjection(usesActiveHardwareTotals: true)
+            ? makeNetworkProjection()
             : .empty
         let primary = VStack(spacing: 12) {
             detailSummaryCard(for: section, networkProjection: networkProjection)
@@ -1724,6 +1746,7 @@ struct MenuBarDashboardView: View {
             case .memory: memoryBreakdownCard
             case .gpu: gpuDevicesCard
             case .storage: storageIOCard
+            case .network: networkInterfacesCard(networkProjection: networkProjection)
             case .fans: fanDetailsCard
             case .battery where model.snapshot.battery.availability.isAvailable: batteryCapacityCard
             default: EmptyView()
@@ -1951,7 +1974,12 @@ struct MenuBarDashboardView: View {
             storageVolumesCard
             storageIOCard
         case .network:
-            networkInterfacesCard(networkProjection: networkProjection)
+            MenuMetricCard(title: "应用流量", symbol: "arrow.up.arrow.down", tint: MenuPalette.cyan) {
+                NetworkTrafficRanking(compact: presentationMode != .inlineDetails(.network))
+            }
+            if presentationMode != .inlineDetails(.network) {
+                networkInterfacesCard(networkProjection: networkProjection)
+            }
         case .fans:
             fanDetailsCard
         case .sensors:
@@ -2717,7 +2745,7 @@ struct MenuBarDashboardView: View {
         preferredStorageVolume(in: model.snapshot.volumes)
     }
 
-    private func makeNetworkProjection(usesActiveHardwareTotals: Bool = false) -> MenuNetworkProjection {
+    private func makeNetworkProjection() -> MenuNetworkProjection {
         let interfaces = model.snapshot.networkInterfaces
         let services = interfaces.filter { interface in
             let name = interface.name.lowercased()
@@ -2733,18 +2761,11 @@ struct MenuBarDashboardView: View {
             return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
         }
 
-        if usesActiveHardwareTotals {
-            let reading = DashboardNetworkReading(interfaces: interfaces)
-            return MenuNetworkProjection(
-                services: services,
-                totalReceivedRate: reading.receivedBytesPerSecond,
-                totalSentRate: reading.sentBytesPerSecond
-            )
-        }
+        let reading = model.networkReading()
         return MenuNetworkProjection(
             services: services,
-            totalReceivedRate: sumIfAvailable(interfaces.compactMap(\.receivedBytesPerSecond)),
-            totalSentRate: sumIfAvailable(interfaces.compactMap(\.sentBytesPerSecond))
+            totalReceivedRate: reading.receivedBytesPerSecond,
+            totalSentRate: reading.sentBytesPerSecond
         )
     }
 
@@ -3301,7 +3322,6 @@ private struct MenuOverviewTopMetric: View {
     let value: String
     let symbol: String
     let tint: Color
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(alignment: .top, spacing: 6) {
@@ -3320,10 +3340,9 @@ private struct MenuOverviewTopMetric: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.72)
                     .layoutPriority(3)
-                    .contentTransition(.numericText())
+                    .modifier(MenuMetricTransition(value: value, duration: 0.24))
             }
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.24), value: value)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         .accessibilityElement(children: .combine)
     }
@@ -3450,7 +3469,6 @@ private struct MenuOverviewIcon: View {
 private struct MenuOverviewPrimaryMetric: View {
     let title: String
     let value: String
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -3464,16 +3482,14 @@ private struct MenuOverviewPrimaryMetric: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.72)
                 .layoutPriority(3)
-                .contentTransition(.numericText())
+                .modifier(MenuMetricTransition(value: value, duration: 0.24))
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.24), value: value)
     }
 }
 
 private struct MenuOverviewPairedValue: View {
     let label: String
     let value: String
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 3) {
@@ -3484,12 +3500,11 @@ private struct MenuOverviewPairedValue: View {
                 .fontWeight(.semibold)
                 .foregroundStyle(MenuOverviewPalette.primaryText)
                 .monospacedDigit()
-                .contentTransition(.numericText())
+                .modifier(MenuMetricTransition(value: value, duration: 0.22))
         }
         .font(.system(size: 9.5, design: .rounded))
         .lineLimit(1)
         .minimumScaleFactor(0.78)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: value)
     }
 }
 
@@ -3497,7 +3512,6 @@ private struct MenuOverviewRate: View {
     let symbol: String
     let value: String
     let tint: Color
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 2) {
@@ -3505,13 +3519,12 @@ private struct MenuOverviewRate: View {
                 .font(.system(size: 7.8, weight: .bold))
             Text(value)
                 .monospacedDigit()
-                .contentTransition(.numericText())
+                .modifier(MenuMetricTransition(value: value, duration: 0.2))
         }
         .font(.system(size: 8.2, weight: .medium, design: .rounded))
         .foregroundStyle(tint)
         .lineLimit(1)
         .minimumScaleFactor(0.7)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: value)
     }
 }
 
@@ -3802,7 +3815,6 @@ private struct MenuProgressRow: View {
     let value: String
     let fraction: Double
     let tint: Color
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 7) {
@@ -3817,9 +3829,8 @@ private struct MenuProgressRow: View {
                 .monospacedDigit()
                 .lineLimit(1)
                 .frame(minWidth: 37, alignment: .trailing)
-                .contentTransition(.numericText())
+                .modifier(MenuMetricTransition(value: value, duration: 0.22))
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: value)
     }
 }
 
@@ -3848,7 +3859,6 @@ private struct MenuValueRow: View {
     @Environment(\.inlineMonitorDetails) private var inline
     let label: String
     let value: String
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -3860,10 +3870,9 @@ private struct MenuValueRow: View {
                 .multilineTextAlignment(.trailing)
                 .lineLimit(2)
                 .minimumScaleFactor(0.8)
-                .contentTransition(.numericText())
+                .modifier(MenuMetricTransition(value: value, duration: 0.22))
         }
         .font(.system(size: inline ? 13 : 10.5))
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: value)
     }
 }
 

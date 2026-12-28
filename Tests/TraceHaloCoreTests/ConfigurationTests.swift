@@ -33,15 +33,16 @@ final class ConfigurationTests: XCTestCase {
     func testStandardConfigurationHasExpectedStatusBarComponents() {
         let components = MonitorConfiguration.standard.statusBarComponents
 
-        XCTAssertEqual(components.map(\.title), ["CPU", "RAM", "SSD", "CPU"])
+        XCTAssertEqual(components.map(\.title), ["CPU", "RAM", "SSD", "CPU", "NET"])
         XCTAssertEqual(
             components.map(\.metric),
-            [.cpuTotal, .memoryPressure, .storageUsed, .temperature]
+            [.cpuTotal, .memoryPressure, .storageUsed, .temperature, .networkReceived]
         )
+        XCTAssertEqual(components.compactMap(\.network), [NetworkStatusOptions()])
         XCTAssertEqual(components.first?.style, .miniChart)
         XCTAssertEqual(
             components.dropFirst().map(\.style),
-            [.verticalGaugeValue, .verticalGaugeValue, .value]
+            [.verticalGaugeValue, .verticalGaugeValue, .value, .value]
         )
         XCTAssertTrue(components.allSatisfy(\.isVisible))
         XCTAssertEqual(MonitorConfiguration.standard.statusBarLayoutMode, .full)
@@ -218,9 +219,54 @@ final class ConfigurationTests: XCTestCase {
 
         XCTAssertEqual(
             configuration.statusBarComponents.map(\.id),
-            [originalIDs[3], originalIDs[1], originalIDs[2], originalIDs[0]]
+            [originalIDs[3], originalIDs[1], originalIDs[2], originalIDs[0], originalIDs[4]]
         )
         XCTAssertFalse(configuration.statusBarComponents[1].isVisible)
+    }
+
+    func testSavedSingleRatesStayIntactAndCombinedNetworkOptionsRoundTrip() throws {
+        let legacy = MonitorConfiguration(panels: [], statusBarComponents: [
+            .init(style: .value, metric: .networkSent, title: "Send", isVisible: false),
+            .init(style: .miniChart, metric: .networkReceived, title: "RX")
+        ])
+        let data = try JSONEncoder().encode(legacy)
+        var configuration = try JSONDecoder().decode(MonitorConfiguration.self, from: data)
+        XCTAssertEqual(configuration, legacy)
+        XCTAssertTrue(configuration.statusBarComponents.allSatisfy { $0.network == nil })
+
+        configuration.addNetworkStatus()
+        configuration.addNetworkStatus()
+        XCTAssertEqual(configuration.statusBarComponents.count, 3)
+        configuration.statusBarComponents.swapAt(0, 2)
+        var options = try XCTUnwrap(configuration.statusBarComponents[0].network)
+        XCTAssertEqual(options.direction, .both)
+        XCTAssertEqual(options.layout, .stacked)
+        XCTAssertEqual(options.labels, .arrows)
+        XCTAssertEqual(options.unit, .automatic)
+        XCTAssertNil(options.interfaceName)
+        options.direction = .upload
+        options.layout = .inline
+        options.labels = .custom
+        options.uploadLabel = "出"
+        options.downloadLabel = "入"
+        options.unit = .megabits
+        options.interfaceName = "en7"
+        configuration.statusBarComponents[0].network = options
+        configuration.statusBarComponents[0].style = .miniChart
+        configuration.statusBarComponents[0].isVisible = false
+        let saved = try JSONEncoder().encode(configuration)
+        XCTAssertEqual(try JSONDecoder().decode(MonitorConfiguration.self, from: saved), configuration)
+    }
+
+    func testNetworkStatusRespectsComponentLimit() {
+        var configuration = MonitorConfiguration(panels: [], statusBarComponents:
+            (0..<MonitorConfiguration.maximumStatusBarComponents).map { _ in
+                MonitorStatusBarComponent(style: .value, metric: .cpuTotal, title: "CPU")
+            }
+        )
+        let saved = configuration
+        configuration.addNetworkStatus()
+        XCTAssertEqual(configuration, saved)
     }
 
     func testQuickItemsCanBeReorderedAndHidden() throws {

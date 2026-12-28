@@ -10,7 +10,7 @@
 
 <p align="center">
   <img alt="Beta" src="https://img.shields.io/badge/status-Beta-f0a43c">
-  <img alt="Source version" src="https://img.shields.io/badge/source-v0.2.2-4f8cff">
+  <img alt="Source version" src="https://img.shields.io/badge/source-v0.2.3-4f8cff">
   <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-202733">
   <img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-56b37f">
 </p>
@@ -19,9 +19,9 @@
   <strong>English</strong> · <a href="README.zh-Hans.md">简体中文</a>
 </p>
 
-## v0.2.2 Beta
+## v0.2.3 Beta
 
-**v0.2.2 Beta (build 46)** fixes reopening the main window from the Dock and menu bar, corrects percentage-chart scaling, and improves input-device charging status. R87PRO receiver diagnostics now distinguish missing reports from real battery readings. [Upgrade notes in Simplified Chinese](docs/releases/v0.2.2.md)
+**v0.2.3 Beta (build 62)** adds per-app network monitoring, configurable upload and download rates in the menu bar, and a tool for reviewing large and old files. Closing the menu bar panel pauses its charts. History updates now reuse unchanged days. [Upgrade notes in Simplified Chinese](docs/releases/v0.2.3.md)
 
 ## Your Mac, at a glance
 
@@ -33,12 +33,13 @@ TraceHalo brings system status and live readings into one home page. Select a re
 - Inspect displays, graphics, keyboards, mice, and trackpads
 - View charge, charging state, cycles, and battery health on MacBooks
 - Review app icons, versions, and disk usage, then choose what to keep when moving an app to the Trash
+- Find files by size and date in **System Tools → Large & Old Files**, review the selection, then move it to the Trash. [Feature guide in Simplified Chinese](docs/large-files.md)
 - Choose exactly what appears in the menu bar
 - Switch between English and Simplified Chinese, light and dark appearance
 
 When macOS or the hardware does not provide a value, TraceHalo shows it as unavailable. It does not invent a value.
 
-TraceHalo does **not** clean disks, manage SSD TRIM, control fans, record keystrokes, or track pointer movement.
+TraceHalo never automatically deletes files or empties the Trash. It does not manage SSD TRIM, control fans, record keystrokes, or track pointer movement.
 
 ## See TraceHalo
 
@@ -52,7 +53,17 @@ Live readings, resource trends, and expandable details share one home page.
 
 Open **Menu Bar Layout** from **Live Monitor** to choose what appears in the menu bar and preview the result immediately.
 
+In **Status Area**, configure **Network Speed** below the live preview. New layouts show upload above download. Existing layouts stay intact until you select **Add Network Speed**. Choose one or both directions, switch to side-by-side values, customize labels and units, or add mini charts. Use **Advanced Customization** to move or remove the item. Compact mode shows only the first visible item.
+
+The default total uses active physical interfaces to avoid double counting VPN traffic. You can also select one interface. A missing reading or disconnected interface shows “—” while a measured idle link shows zero. KB/s and MB/s use the dashboard’s 1024-based units. One Mbps is 1,000,000 bits per second.
+
 ![TraceHalo menu bar configuration](docs/images/en/live-monitor.png)
+
+### See which apps are using the network
+
+Open **Network Monitor** in the sidebar. **This Session** adds an app the first time it transfers data and keeps it on the list until TraceHalo quits. Its rate returns to zero when it goes idle. Select **All** to load the full list of running apps. Click a column header to sort, or search by app, process name, or PID. Live Monitor and the menu bar show the current top five in their network details.
+
+TraceHalo warms a shared app traffic cache at launch. It reads macOS process byte counts every five seconds in the background and every two seconds while an app traffic list is visible. After a wake or a read error, the last successful reading remains visible with its sample time. Proxies and VPNs may transfer data for other apps, so process rates may not add up to the interface totals.
 
 ### Check storage and disk activity
 

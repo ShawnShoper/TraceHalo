@@ -327,6 +327,76 @@ final class DashboardHistoryStoreTests: XCTestCase {
         XCTAssertEqual(before.contentModificationDate, after.contentModificationDate)
     }
 
+    func testIncrementalWritePrunesOnlyExpiredMinutesAcrossDayBoundary() async {
+        let directory = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = Date(timeIntervalSince1970: 90 * 86_400 + 120)
+        let cutoff = now.addingTimeInterval(-DashboardHistoryRetention.threeDays.duration)
+        let retained = [
+            sample(date: cutoff, cpu: 10),
+            sample(date: now.addingTimeInterval(-86_400), cpu: 20),
+            sample(date: now.addingTimeInterval(-60), cpu: 30)
+        ]
+        let store = DashboardHistoryStore(directoryURL: directory)
+        for offset in [-180.0, -60.0] {
+            await store.record(sample(date: cutoff.addingTimeInterval(offset), cpu: 5), retention: .sevenDays, now: now)
+        }
+        for row in retained {
+            await store.record(row, retention: .sevenDays, now: now)
+        }
+        let newest = sample(date: now, cpu: 40)
+        await store.record(newest, retention: .threeDays, now: now)
+
+        // Reload with a wider window so it cannot mask a stale file on disk.
+        let reloaded = await DashboardHistoryStore(directoryURL: directory).load(retention: .sevenDays, now: now)
+        XCTAssertEqual(reloaded.samples, retained + [newest])
+    }
+
+    func testBackfillAndClockRollbackKeepMinutesOrderedWithoutFutureRows() async {
+        let directory = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DashboardHistoryStore(directoryURL: directory)
+        let now = Date(timeIntervalSince1970: 90 * 86_400 + 600)
+        let newest = sample(date: now, cpu: 80)
+        let older = sample(date: now.addingTimeInterval(-180), cpu: 10)
+        let middle = sample(date: now.addingTimeInterval(-120), cpu: 20)
+        let replacement = sample(date: now.addingTimeInterval(-117), cpu: 25)
+        for row in [newest, older, middle, replacement] {
+            await store.record(row, retention: .threeDays, now: now)
+        }
+        let before = await store.updateRetention(.threeDays, now: now)
+        XCTAssertEqual(before.samples, [older, replacement, newest])
+        let rolledBack = sample(date: now.addingTimeInterval(-60), cpu: 30)
+        await store.record(rolledBack, retention: .threeDays, now: rolledBack.date)
+        let reloaded = await DashboardHistoryStore(directoryURL: directory).load(retention: .threeDays, now: now)
+        XCTAssertEqual(reloaded.samples, [older, replacement, rolledBack])
+    }
+
+    func testGrowingNewestSegmentCountsUnchangedDaysAgainstByteLimit() async throws {
+        let directory = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let now = Date(timeIntervalSince1970: 90 * 86_400 + 120)
+        let yesterday = sample(date: now.addingTimeInterval(-86_400), cpu: 10)
+        let first = sample(date: now.addingTimeInterval(-60), cpu: 20)
+        let second = sample(date: now, cpu: 30)
+        let writer = DashboardHistoryStore(directoryURL: directory)
+        for row in [yesterday, first] {
+            await writer.record(row, retention: .threeDays, now: now)
+        }
+        let budget = try historyFiles(in: directory).reduce(0) { total, file in
+            total + (try Data(contentsOf: file).count)
+        }
+        let limited = DashboardHistoryStore(directoryURL: directory, hardByteLimit: budget)
+        let initial = await limited.load(retention: .threeDays, now: now)
+        XCTAssertEqual(initial.samples, [yesterday, first])
+        await limited.record(second, retention: .threeDays, now: now)
+        let files = try historyFiles(in: directory)
+        XCTAssertEqual(files.count, 1)
+        XCTAssertLessThanOrEqual(try Data(contentsOf: XCTUnwrap(files.first)).count, budget)
+        let reloaded = await DashboardHistoryStore(directoryURL: directory).load(retention: .threeDays, now: now)
+        XCTAssertEqual(reloaded.samples, [first, second])
+    }
+
     private func makeTemporaryDirectory() -> URL {
         FileManager.default.temporaryDirectory
             .appendingPathComponent("tracehalo-history-\(UUID().uuidString)", isDirectory: true)

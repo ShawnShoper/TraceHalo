@@ -265,7 +265,9 @@ private struct MenuBarWindowActionBridge: NSViewRepresentable {
         }
     }
 }
+#endif
 
+// MenuBarStatusItemController also compiles in the snapshot harness.
 enum MainWindowRecoveryPolicy {
     /// Keep a usable window on one display. A one-pixel intersection or a
     /// titlebar above the visible desktop is not a successful restoration.
@@ -307,6 +309,7 @@ enum MainWindowRecoveryPolicy {
     }
 }
 
+#if !SNAPSHOT_QA
 enum MainWindowLayoutPolicy {
     struct LockedCanvas: Equatable {
         let contentSize: CGSize

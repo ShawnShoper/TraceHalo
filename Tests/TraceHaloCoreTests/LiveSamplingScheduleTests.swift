@@ -1,8 +1,33 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import TraceHaloCore
 
 final class LiveSamplingScheduleTests: XCTestCase {
+    @MainActor
+    func testRepeatedSnapshotsReleaseMachHostSendRights() async {
+        let service = LiveSystemService()
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
+
+        func sendRights() -> mach_port_urefs_t {
+            var count: mach_port_urefs_t = 0
+            let result = mach_port_get_refs(
+                mach_task_self_, host, mach_port_right_t(MACH_PORT_RIGHT_SEND), &count
+            )
+            XCTAssertEqual(result, KERN_SUCCESS)
+            return count
+        }
+
+        // Prime the slower inventory readers before measuring the per-sample path.
+        _ = await service.snapshot()
+        let baseline = sendRights()
+        for _ in 0..<20 {
+            _ = await service.snapshot()
+        }
+        XCTAssertEqual(sendRights(), baseline)
+    }
+
     func testKeepsHighCostDomainsInsideTheirIntendedCadenceBands() {
         XCTAssertEqual(LiveSamplingDomain.processes.interval, 10)
         XCTAssertEqual(LiveSamplingDomain.wifiLinkDetails.interval, 10)
